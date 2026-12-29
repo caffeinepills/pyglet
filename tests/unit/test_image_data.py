@@ -1,6 +1,15 @@
+from __future__ import annotations
+
+import pickle
+import struct
+from typing import TYPE_CHECKING
+
 import pytest
 
 from pyglet.image import ImageData
+
+if TYPE_CHECKING:
+    from pyglet.customtypes import DataTypes
 
 
 @pytest.mark.parametrize("source_format", ["RGB", "BGR"])
@@ -143,3 +152,72 @@ def test_rgba_from_padded_r_with_output_padding():
         1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 0, 0,
         5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 0, 0,
     ))
+
+
+@pytest.mark.parametrize("fmt", ["RGB", "BGR"])
+def test_signed_byte_opaque_alpha(fmt: str) -> None:
+    image = ImageData(1, 1, fmt, struct.pack("3b", -128, 0, 100), data_type="b")
+    assert image.get_bytes(fmt + "A", 4) == struct.pack("4b", -128, 0, 100, 127)
+
+
+@pytest.mark.parametrize("data_type", ["H", "f"])
+def test_typed_image_default_pitch(data_type: DataTypes) -> None:
+    pixel = struct.pack(f"=3{data_type}", 10, 20, 30)
+    image = ImageData(2, 1, "RGB", pixel * 2, data_type=data_type)
+
+    assert image.pitch == 2 * len(pixel)
+    assert image.component_size == len(pixel) // 3
+    assert image.pixel_size == len(pixel)
+    assert image.get_bytes() == pixel * 2
+
+
+@pytest.mark.parametrize("data_type", ["H", "f"])
+@pytest.mark.parametrize("reverse_rows", [False, True])
+def test_typed_image_region_preserves_full_components(data_type: DataTypes, reverse_rows: bool) -> None:
+    # Three RGB pixels per row, with alignment padding.
+    pixels = [
+        [(1, 2, 3), (10, 20, 30), (40, 50, 60)],
+        [(4, 5, 6), (70, 80, 90), (100, 110, 120)],
+    ]
+    rows = [
+        b"".join(struct.pack(f"=3{data_type}", *pixel) for pixel in row)
+        for row in pixels
+    ]
+    rows = [row + b"\x00" * 4 for row in rows]
+    source_pitch = len(rows[0])
+    if reverse_rows:
+        rows.reverse()
+        source_pitch = -source_pitch
+    image = ImageData(3, 2, "RGB", b"".join(rows), pitch=source_pitch, data_type=data_type)
+
+    region = image.get_region(1, 0, 2, 2)
+    assert region.data_type == data_type
+    expected = b"".join(
+        struct.pack(f"=3{data_type}", *pixel) for row in pixels for pixel in row[1:]
+    )
+    assert region.get_bytes() == expected
+
+    packed_pitch = len(expected) // 2
+    assert region.get_bytes("RGB", -packed_pitch) == expected[packed_pitch:] + expected[:packed_pitch]
+    assert image.get_bytes() == b"".join(rows)
+
+
+@pytest.mark.parametrize(("data_type", "alpha"), [("H", 65535), ("h", 32767), ("f", 1.0)])
+def test_typed_region_converts_whole_components(data_type: DataTypes, alpha: float) -> None:
+    row = struct.pack(f"6{data_type}", 1, 2, 3, 256, 511, 1024) + b"pad"
+    image = ImageData(2, 2, "RGB", row * 2, pitch=len(row), data_type=data_type)
+    region = image.get_region(1, 0, 1, 2)
+    region.format = "BGRA"
+    expected = struct.pack(f"4{data_type}", 1024, 511, 256, alpha)
+    assert region.pixel_size == len(expected)
+    assert region.get_bytes("BGRA", region.pixel_size) == expected * 2
+
+
+def test_typed_image_and_region_pickle() -> None:
+    image = ImageData(2, 2, "R", struct.pack("4H", 1, 2, 3, 4), data_type="H")
+    restored = pickle.loads(pickle.dumps(image))
+    assert restored.component_size == 2
+    crop = restored.get_region(1, 0, 1, 2)
+    region = pickle.loads(pickle.dumps(crop))
+    assert region.pixel_size == 2
+    assert region.get_bytes() == struct.pack("2H", 2, 4)

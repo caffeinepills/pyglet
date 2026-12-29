@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import re
+import struct
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import (
     TYPE_CHECKING, Any, BinaryIO, ClassVar, Generic, Protocol, TypeVar, Union, cast, overload,
 )
@@ -21,6 +23,8 @@ if TYPE_CHECKING:
     from pyglet.customtypes import DataTypes
     from pyglet.graphics.api.base import SurfaceContextT
     from pyglet.graphics.texture import CompressedTexture, Texture, TextureGrid, TextureSequence
+
+    ImageBuffer = bytes | bytearray | memoryview | Array[Any]
 
 
 class ImagePattern(ABC):
@@ -172,10 +176,10 @@ class ImageData(_AbstractImage):
     _desired_format: str
     _data_type: DataTypes
     _current_pitch: int
-    _current_data: bytes | Array[Any]
+    _current_data: ImageBuffer
     pitch: int
 
-    def __init__(self, width: int, height: int, fmt: str, data: bytes | Array[Any], pitch: int | None = None,
+    def __init__(self, width: int, height: int, fmt: str, data: ImageBuffer, pitch: int | None = None,
                  data_type: DataTypes = "B") -> None:
         """Initialize image data.
 
@@ -187,11 +191,12 @@ class ImageData(_AbstractImage):
             fmt:
                 A valid format string, such as 'RGB', 'RGBA', 'ARGB', etc.
             data:
-                Bytes or a ctypes array containing the raw image data. The
+                Bytes, a bytearray, a memoryview or a ctypes array containing the raw image data. The
                 supplied object is retained until a conversion requires bytes.
             pitch:
                 If specified, the number of bytes per row.  Negative values
-                indicate a top-to-bottom arrangement.  Defaults to ``width * len(format)``.
+                indicate a top-to-bottom arrangement. Defaults to the packed row size
+                in bytes, accounting for the component data type.
             data_type:
                 The data type of the underlying data. Defaults to unsigned bytes.
         """
@@ -200,7 +205,7 @@ class ImageData(_AbstractImage):
         self._current_format = self._desired_format = fmt.upper()
         self._data_type = data_type
         self._current_data = data
-        self.pitch = pitch or width * len(fmt)
+        self.pitch = pitch or width * self.pixel_size
         self._current_pitch = self.pitch
 
     def __getstate__(self) -> dict[str, int | str | bytes]:
@@ -219,6 +224,20 @@ class ImageData(_AbstractImage):
     def data_type(self) -> DataTypes:
         return self._data_type
 
+    @cached_property
+    def _component_size(self) -> int:
+        return struct.calcsize(self._data_type)
+
+    @property
+    def component_size(self) -> int:
+        """Size of one component in bytes."""
+        return self._component_size
+
+    @property
+    def pixel_size(self) -> int:
+        """Size of one pixel in bytes in the requested format."""
+        return len(self._desired_format) * self._component_size
+
     def get_image_data(self) -> ImageData:
         return self
 
@@ -232,16 +251,16 @@ class ImageData(_AbstractImage):
         self._desired_format = fmt.upper()
         self._current_texture = None
 
-    def get_bytes(self, fmt: str | None = None, pitch: int | None = None) -> bytes | Array[Any]:
+    def get_bytes(self, fmt: str | None = None, pitch: int | None = None) -> ImageBuffer:
         """Get the byte data of the image.
 
         This method returns the raw byte data of the image, with optional conversion.
-        If no conversion is needed, the original bytes or ctypes array is returned.
+        If no conversion is needed, the original buffer is returned.
         To convert the data into another format, you can provide ``fmt`` and ``pitch``
         arguments. For example, if the image format is ``RGBA``, and you wish to get
         the byte data in ``RGB`` format::
 
-            rgb_pitch = my_image.width * len('RGB')
+            rgb_pitch = my_image.width * len('RGB') * my_image.component_size
             rgb_img_bytes = my_image.get_bytes(fmt='RGB', pitch=rgb_pitch)
 
         The image ``pitch`` may be negative, so be sure to check that when converting
@@ -249,15 +268,15 @@ class ImageData(_AbstractImage):
         to appear "upside-down".
 
         When converting RGB or BGR data to a format with alpha, the added
-        alpha is 255 (opaque). Other missing components copy the first source
-        component, including alpha when expanding single-channel data.
+        alpha is opaque (the maximum positive value for integers, or
+        1.0 for floats). Other missing components copy the first
+        source component, including alpha when expanding single-channel data.
 
         Args:
             fmt:
                 If provided, get the data in another format.
             pitch:
-                The number of bytes per row. This generally means the length
-                of the format string * the number of pixels per row.
+                The number of bytes per row, including any padding.
                 Negative values indicate a top-to-bottom arrangement.
 
         Note:
@@ -272,7 +291,7 @@ class ImageData(_AbstractImage):
             return self._current_data
         return self.convert(fmt, pitch)
 
-    def set_bytes(self, fmt: str, pitch: int, data: bytes | Array[Any]) -> None:
+    def set_bytes(self, fmt: str, pitch: int, data: ImageBuffer) -> None:
         """Set the byte data of the image.
 
         Args:
@@ -280,11 +299,10 @@ class ImageData(_AbstractImage):
                 The format string of the supplied data.
                 For example: "RGB" or "RGBA"
             pitch:
-                The number of bytes per row. This generally means the length
-                of the format string * the number of pixels per row.
+                The number of bytes per row, including any padding.
                 Negative values indicate a top-to-bottom arrangement.
             data:
-                Image data as bytes or a ctypes array.
+                Image data as bytes, a bytearray, a memoryview or a ctypes array.
         """
         self._current_format = fmt
         self._current_pitch = pitch
@@ -309,13 +327,13 @@ class ImageData(_AbstractImage):
     def blit(self, x: int, y: int, z: int = 0, width: int | None = None, height: int | None = None) -> None:
         raise NotImplementedError("This is no longer supported. Check documentation for 3.0 migration.")
 
-    def convert(self, fmt: str, pitch: int) -> bytes | Array[Any]:
+    def convert(self, fmt: str, pitch: int) -> ImageBuffer:
         """Convert data to the desired format.
 
         This method does not alter this instance's current format or pitch.
 
         Can be expensive depending on the size of the image and kind of re-ordering.
-        If no conversion is needed, the original bytes or ctypes array is returned.
+        If no conversion is needed, the original buffer is returned.
         """
         if fmt == self._current_format and pitch == self._current_pitch:
             return self._current_data
@@ -326,6 +344,7 @@ class ImageData(_AbstractImage):
         current_format = self._current_format
         sign_pitch = -1 if current_pitch < 0 else 1
         if fmt != self._current_format:
+            component_size = self._component_size
             # Create replacement string, e.g. r'\4\1\2\3' to convert RGBA to ARGB
             repl = asbytes('')
             for c in fmt:
@@ -333,12 +352,16 @@ class ImageData(_AbstractImage):
                     idx = current_format.index(c) + 1
                 except ValueError:
                     if c == 'A' and current_format in ('RGB', 'BGR'):
-                        repl += b'\xff'
+                        repl += b'\xff' if self._data_type == 'B' else self._opaque_alpha()
                         continue
                     idx = 1
                 repl += asbytes(fr'\{idx:d}')
 
-            if len(current_format) == 1:
+            if component_size > 1 and 1 <= len(current_format) <= 4:
+                # Keep each component in one capture group, regardless of byte width.
+                group = b'(' + b'.' * component_size + b')'
+                swap_pattern = re.compile(group * len(current_format), re.DOTALL)
+            elif len(current_format) == 1:
                 swap_pattern = self._swap1_pattern
             elif len(current_format) == 2:
                 swap_pattern = self._swap2_pattern
@@ -349,7 +372,7 @@ class ImageData(_AbstractImage):
             else:
                 raise ImageException('Current image format is wider than 32 bits.')
 
-            packed_pitch = self.width * len(current_format)
+            packed_pitch = self.width * len(current_format) * component_size
             if abs(self._current_pitch) != packed_pitch:
                 # Pitch is wider than pixel data, need to go row-by-row.
                 new_pitch = abs(self._current_pitch)
@@ -361,7 +384,7 @@ class ImageData(_AbstractImage):
                 data = swap_pattern.sub(repl, data)
 
             # After conversion, rows will always be tightly packed
-            current_pitch = sign_pitch * (len(fmt) * self.width)
+            current_pitch = sign_pitch * self.width * len(fmt) * component_size
 
         if pitch != current_pitch:
             # Re-pack per source row when changing row width and/or sign.
@@ -384,6 +407,16 @@ class ImageData(_AbstractImage):
             data = b''.join(rows)
 
         return data
+
+    def _opaque_alpha(self) -> bytes:
+        """Return an opaque alpha component for RGB or BGR data."""
+        if self._data_type in ('f', 'd'):
+            return struct.pack(self._data_type, 1.0)
+
+        bits = self._component_size * 8
+        if self._data_type.islower():  # Signed integer
+            bits -= 1
+        return struct.pack(self._data_type, (1 << bits) - 1)
 
     def _ensure_bytes(self) -> None:
         if type(self._current_data) is not bytes:
@@ -425,8 +458,9 @@ class ImageDataRegion(ImageData):
         }
 
     def get_bytes(self, fmt: str | None = None, pitch: int | None = None) -> bytes:
-        x1 = len(self._current_format) * self.x
-        x2 = len(self._current_format) * (self.x + self.width)
+        pixel_size = len(self._current_format) * self._component_size
+        x1 = pixel_size * self.x
+        x2 = pixel_size * (self.x + self.width)
 
         self._ensure_bytes()
         data = cast(bytes, self._current_data)
@@ -438,7 +472,7 @@ class ImageDataRegion(ImageData):
         rows = [row[x1:x2] for row in rows[self.y : self.y + self.height]]
         self._current_data = b''.join(rows)
         self._source_height = self.height
-        self._current_pitch = self.width * len(self._current_format)
+        self._current_pitch = self.width * pixel_size
         self._current_texture = None
         self.x = 0
         self.y = 0
@@ -447,7 +481,7 @@ class ImageDataRegion(ImageData):
         pitch = pitch or self._current_pitch
         return cast(bytes, super().get_bytes(fmt, pitch))
 
-    def set_bytes(self, fmt: str, pitch: int, data: bytes | Array[Any]) -> None:
+    def set_bytes(self, fmt: str, pitch: int, data: ImageBuffer) -> None:
         self._source_height = self.height
         self.x = 0
         self.y = 0
