@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from ctypes import Array, byref, c_float, c_int, c_uint, sizeof
+import struct
+from ctypes import Array, byref, c_float, c_int, c_uint, c_ushort, sizeof
 from typing import TYPE_CHECKING
 
 import pyglet
@@ -18,6 +19,8 @@ from tests.annotations import GraphicsAPIGroups, require_graphics_api
 
 if TYPE_CHECKING:
     from typing import Any
+
+    from pyglet.customtypes import DataTypes
 
 
 pytestmark = require_graphics_api(GraphicsAPIGroups.GL3)
@@ -178,6 +181,146 @@ def test_gles_fetch_restores_framebuffer_and_pack_state(test_window):
         context.glPixelStorei(gl.GL_PACK_ALIGNMENT, 4)
         framebuffer.unbind()
         framebuffer.delete()
+
+
+@require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)
+@pytest.mark.parametrize("kind", ["3d", "array"])
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("region", [False, True], ids=["whole", "region"])
+def test_integer_alias_upload(test_window: Window, kind: str, sign: int, region: bool) -> None:
+    """The I in RGBAI describes the transfer and occupies no space in a pixel."""
+    test_window.switch_to()
+    rows = [bytes((7, 11, 21, 255)), bytes((12, 13, 14, 15))]
+    if region:
+        parent = [bytes(12), *(bytes(4) + row + bytes(4) for row in rows), bytes(12)]
+        image = ImageData(3, 4, "RGBAI", b"".join(parent[::sign]), pitch=sign * 12).get_region(1, 1, 1, 2)
+    else:
+        image = ImageData(1, 2, "RGBAI", b"".join(rows[::sign]), pitch=sign * 4)
+    if kind == "3d":
+        texture = pyglet.graphics.Texture3D.create(
+            1, 2, tex_type=TextureType.TYPE_3D, internal_format_type="I", internal_format_size=32,
+            context=test_window.context,
+        )
+    else:
+        texture = pyglet.graphics.TextureArray.create(
+            1, 2, max_depth=1, internal_format_type="I", internal_format_size=32, context=test_window.context,
+        )
+    try:
+        texture.bind()
+        texture.upload(image, 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == tuple(b"".join(rows))
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize("kind", ["2d", "3d", "array", "sequence"])
+@pytest.mark.parametrize(("storage", "source", "pixel"), [
+    ("i", "b", (-128, -1, 0, 127)),
+    ("I", "B", (0, 1, 128, 255)),
+    ("i", "h", (-32768, -1, 0, 32767)),
+    ("I", "H", (0, 1, 32768, 65535)),
+    ("i", "i", (-2147483648, -1, 0, 2147483647)),
+    ("I", "I", (0, 1, 2147483648, 4294967295)),
+    ("f", "f", (-1.5, 0.25, 1.0, 65537.5)),
+])
+def test_typed_texture_allocation(test_window: Window, kind: str, storage: str, source: DataTypes,
+                                  pixel: tuple[int | float, ...]) -> None:
+    """Check storage allocation, a typed upload and a blank mip level at full precision."""
+    test_window.switch_to()
+    context = test_window.context
+    if (source == "f" and not context.info.pixel_transfer.direct_texture_readback
+            and not context.info.have_extension("GL_EXT_color_buffer_float")):
+        pytest.skip("Reading floating-point textures through a framebuffer requires GL_EXT_color_buffer_float.")
+    options: dict[str, Any] = {
+        "internal_format_type": storage, "internal_format_size": struct.calcsize(source) * 8,
+        "filters": TextureFilter.NEAREST, "context": context,
+    }
+    image = ImageData(3, 2, "RGBA", struct.pack(f"4{source}", *pixel) * 6, data_type=source)
+    layer = 1 if kind in ("array", "sequence") else 0
+    if kind == "sequence":
+        texture = pyglet.graphics.Texture3D.create_for_images([image, image], **options)
+    elif kind == "array":
+        texture = pyglet.graphics.TextureArray.create(3, 2, max_depth=2, **options)
+    elif kind == "3d":
+        texture = pyglet.graphics.Texture3D.create(3, 2, tex_type=TextureType.TYPE_3D, **options)
+    else:
+        texture = Texture.create(3, 2, **options)
+    try:
+        if kind != "sequence":
+            texture.bind()
+            texture.upload(image, 0, 0, layer)
+        texture.init_mipmaps(2)
+        assert tuple(texture.read_pixels(z=layer).data) == pixel * 6
+        assert tuple(texture.read_pixels(level=1).data) == (0, 0, 0, 0)
+    finally:
+        texture.delete()
+
+
+@require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)
+@pytest.mark.parametrize("data_type", ["H", "f"])
+@pytest.mark.parametrize("create_from_image", [True, False])
+def test_typed_texture_transfer(test_window: Window, data_type: DataTypes, create_from_image: bool) -> None:
+    """Both texture creation and sub-image upload must transfer every row at full precision."""
+    test_window.switch_to()
+    context = test_window.context
+    values = tuple(i * 4097 if data_type == "H" else i / 16 for i in range(16))
+    image = ImageData(2, 2, "RGBA", struct.pack(f"16{data_type}", *values), data_type=data_type)
+    bits = 16 if data_type == "H" else 32
+    if create_from_image:
+        texture = Texture.create_from_image(image, internal_format_size=bits, context=context)
+    else:
+        texture = Texture.create(2, 2, internal_format_size=bits, internal_format_type=data_type, context=context)
+    try:
+        texture.bind()
+        if not create_from_image:
+            texture.upload(image, 0, 0, 0)
+        if data_type == "H":
+            # read_pixels returns normalized colors as bytes. Check all 16 bits here.
+            pixels = (c_ushort * 16)()
+            context.glGetTexImage(texture.target, 0, gl.GL_RGBA, gl.GL_UNSIGNED_SHORT, pixels)
+            assert tuple(pixels) == values
+        else:
+            assert tuple(texture.read_pixels().data) == values
+    finally:
+        texture.delete()
+
+
+@require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)
+@pytest.mark.parametrize("data_type", ["f", "i", "I"])
+def test_typed_readback_reupload(test_window: Window, data_type: DataTypes) -> None:
+    test_window.switch_to()
+    values = tuple(range(16))
+    image = ImageData(2, 2, "RGBA", struct.pack(f"16{data_type}", *values), data_type=data_type)
+    texture = Texture.create_from_image(image, internal_format_size=32, context=test_window.context)
+    try:
+        source = texture.read_pixels().to_image_data()
+        texture.bind()
+        texture.upload(source.get_region(1, 0, 1, 2), 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == values[4:8] * 2 + values[12:] * 2
+    finally:
+        texture.delete()
+
+
+@require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)
+@pytest.mark.parametrize("layered", [False, True])
+@pytest.mark.parametrize(("sign", "padding"), [(1, 0), (1, 4), (-1, 4)])
+def test_float_texture_region_upload(test_window: Window, layered: bool, sign: int, padding: int) -> None:
+    test_window.switch_to()
+    rows = [struct.pack("12f", *range(i, i + 12)) + bytes(padding) for i in range(0, 36, 12)]
+    image = ImageData(3, 3, "RGBA", b"".join(rows[::sign]), pitch=sign * len(rows[0]), data_type="f")
+    region = image.get_region(1, 1, 2, 2)
+    if layered:
+        texture = pyglet.graphics.TextureArray.create(
+            2, 2, max_depth=1, internal_format_size=32, internal_format_type="f", context=test_window.context,
+        )
+    else:
+        texture = Texture.create(2, 2, internal_format_size=32, internal_format_type="f", context=test_window.context)
+    try:
+        texture.bind()
+        texture.upload(region, 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == (*range(16, 24), *range(28, 36))
+    finally:
+        texture.delete()
 
 
 @require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)

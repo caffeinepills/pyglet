@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import struct
+from math import gcd
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from typing import Any, Generic, Literal, Protocol, Self, TYPE_CHECKING, TypeVar, cast, overload
 
 import pyglet
-from pyglet.graphics import TextureError
+from pyglet.graphics import TextureError, TextureFormatError
 from pyglet.enums import AddressMode, ComponentFormat, TextureFilter, TextureType, GraphicsAPI
 from pyglet.graphics.resource import GraphicsResource, TextureKey
 from pyglet.graphics.api.base import SurfaceContextT
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from pyglet.customtypes import DataTypes
+    from pyglet.image.base import ImageBuffer
 
 
 class TextureArraySizeExceeded(TextureError):  # noqa: N818 - preserve the existing public exception name
@@ -387,7 +389,7 @@ class Texture(_AbstractImage, GraphicsResource[Any, TextureKey], Generic[Surface
                           level: int = 0) -> None:
         raise NotImplementedError
 
-    def _begin_upload(self, image_data: ImageData | ImageDataRegion) -> None:
+    def _begin_upload(self, region: ImageDataRegion | None, align: int, row_length: int) -> None:
         """Prepare backend state for an upload."""
         return None
 
@@ -396,36 +398,64 @@ class Texture(_AbstractImage, GraphicsResource[Any, TextureKey], Generic[Surface
         return None
 
     @staticmethod
-    def _get_image_alignment(image_data: ImageData) -> tuple[int, int]:
-        """Image alignment and row length information on an Image to upload.
+    def _get_image_alignment(width: int, pixel_size: int, pitch: int) -> tuple[int, int] | None:
+        """Return unpack alignment and row length, or None if the rows need packing."""
+        if pitch < width * pixel_size:
+            return None
 
-        Args:
-            image_data: The image data to get the alignment from.
+        # GL rounds the row up to a multiple of 1, 2, 4 or 8 bytes.
+        align = gcd(8, pitch)
+        row_length, padding = divmod(pitch, pixel_size)
+        if padding >= align:
+            return None
+        return align, 0 if row_length == width else row_length
 
-        Returns:
-            (align, row_length)
-                align: 1, 2, 4, or 8 \
-                row_length: 0 if tightly packed.
-        """
-        components = len(image_data.format)
-        width = image_data.width
-        packed_row_bytes = width * components
-        pitch = abs(image_data._current_pitch)
-        if packed_row_bytes % 8 == 0:
-            align = 8
-        elif packed_row_bytes % 4 == 0:
-            align = 4
-        elif packed_row_bytes % 2 == 0:
-            align = 2
+    @classmethod
+    def _get_upload_data(cls, image: ImageData, fmt: str, *,
+                         unpack_row_length: bool = False) -> tuple[ImageBuffer, int, int, ImageDataRegion | None]:
+        """Return the buffer, alignment, row length and any region still to be skipped by the GPU."""
+        source = image._current_format  # noqa: SLF001
+        pitch = image._current_pitch  # noqa: SLF001
+        data = image._current_data  # noqa: SLF001
+        x = y = 0
+        region = image if isinstance(image, ImageDataRegion) else None
+        if region is not None:
+            x, y = region.x, region.y
+            if x < 0 or y < 0 or y + image.height > region._source_height:  # noqa: SLF001
+                raise TextureFormatError("Region lies outside the source image.")
+            if pitch < 0:
+                y = region._source_height - y - image.height  # noqa: SLF001
+
+        # An integer transfer suffix describes the GPU format, not another component.
+        integer_format = source in ("RI", "RGI", "RGBI", "BGRI", "RGBAI", "BGRAI")
+        if integer_format:
+            source = source[:-1]
+        pixel_size = image.pixel_size if source == image.format else len(source) * image.component_size
+        row_bytes = (x + image.width) * pixel_size
+        required = (y + image.height - 1) * abs(pitch) + row_bytes
+        if isinstance(data, (bytes, bytearray)):
+            size = len(data)
         else:
-            align = 1
+            size = data.byteLength if hasattr(data, "byteLength") else memoryview(data).nbytes
+        if not pixel_size or abs(pitch) < row_bytes or size < required:
+            raise TextureFormatError("Image buffer or pitch is too small for the requested pixels.")
 
-        if pitch == packed_row_bytes:
-            row_length = 0
-        else:
-            row_length = pitch // components
+        packed = not (x or y) and pitch == row_bytes
+        if fmt == source and (packed or unpack_row_length):
+            layout = cls._get_image_alignment(image.width, pixel_size, pitch)
+            if layout is not None:
+                if isinstance(data, memoryview) and not data.c_contiguous:
+                    data = data.tobytes()
+                return data, *layout, region
 
-        return align, row_length
+        if integer_format:
+            # Give the converter a component-only view without changing the caller's format.
+            height = region._source_height if region is not None else image.height  # noqa: SLF001
+            image = ImageData(x + image.width, height, source, data, pitch, image.data_type)
+            if region is not None:
+                image = image.get_region(region.x, region.y, region.width, region.height)
+        packed_pitch = image.width * len(fmt) * image.component_size
+        return image.get_bytes(fmt, packed_pitch), 1, 0, None
 
     def _compute_mipmap_count(self) -> int:
         max_size = max(self.width, self.height)
@@ -539,11 +569,10 @@ class Texture(_AbstractImage, GraphicsResource[Any, TextureKey], Generic[Surface
         if level >= self._mipmap_levels:
             msg = f"Mipmap level {level} is not initialized. Call init_mipmaps or generate_mipmaps first."
             raise TextureError(msg)
-        self._begin_upload(image)
-
-        self._update_subregion(image, x, y, z, level=level)
-
-        self._end_upload(image)
+        try:
+            self._update_subregion(image, x, y, z, level=level)
+        finally:
+            self._end_upload(image)
 
         # Flush image upload before data gets GC'd:
         self._flush()

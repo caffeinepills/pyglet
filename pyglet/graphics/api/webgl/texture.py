@@ -30,14 +30,14 @@ from pyglet.graphics.api.webgl.gl import (
     GL_RGBA32F,
     GL_RGBA_INTEGER,
     # Sized internal formats resolved dynamically by _get_internal_format:
-    GL_R8,  # noqa: F401
-    GL_R16,  # noqa: F401
-    GL_RG8,  # noqa: F401
-    GL_RG16,  # noqa: F401
-    GL_RGB8,  # noqa: F401
-    GL_RGB16,  # noqa: F401
-    GL_RGBA8,  # noqa: F401
-    GL_RGBA16,  # noqa: F401
+    GL_R8,
+    GL_R16,
+    GL_RG8,
+    GL_RG16,
+    GL_RGB8,
+    GL_RGB16,
+    GL_RGBA8,
+    GL_RGBA16,
     GL_R16F,  # noqa: F401
     GL_R32F,  # noqa: F401
     GL_RG16F,  # noqa: F401
@@ -176,6 +176,8 @@ _api_pixel_formats = {
 _data_types = {
     "b": gl.GL_BYTE,
     "B": gl.GL_UNSIGNED_BYTE,
+    "h": gl.GL_SHORT,
+    "H": gl.GL_UNSIGNED_SHORT,
     "i": gl.GL_INT,
     "I": gl.GL_UNSIGNED_INT,
     "f": gl.GL_FLOAT,
@@ -184,21 +186,56 @@ _data_types = {
 _component_types = {
     "b": js.Int8Array,
     "B": js.Uint8Array,
+    "h": js.Int16Array,
+    "H": js.Uint16Array,
     "i": js.Int32Array,
     "I": js.Uint32Array,
     "f": js.Float32Array,
 }
 
-def _get_gl_format_and_type(fmt: str) -> tuple[int, int]:
+# Signed normalized texture storage has different extension requirements from renderbuffers.
+_signed_normalized_formats = {
+    GL_R8: gl.GL_R8_SNORM,
+    GL_RG8: gl.GL_RG8_SNORM,
+    GL_RGB8: gl.GL_RGB8_SNORM,
+    GL_RGBA8: gl.GL_RGBA8_SNORM,
+    GL_R16: gl.GL_R16_SNORM,
+    GL_RG16: gl.GL_RG16_SNORM,
+    GL_RGB16: gl.GL_RGB16_SNORM,
+    GL_RGBA16: gl.GL_RGBA16_SNORM,
+}
+
+# WebGL requires integer transfers to match the storage width and signedness.
+# Both 16-bit and 32-bit floating-point textures accept Float32Array.
+_transfer_types = {
+    "i": {8: "b", 16: "h", 32: "i"},
+    "I": {8: "B", 16: "H", 32: "I"},
+    "b": {8: "b", 16: "h"},
+    "B": {8: "B", 16: "H"},
+    "h": {16: "h"},
+    "H": {16: "H"},
+    "f": {16: "f", 32: "f"},
+}
+
+
+def _get_gl_format_and_type(fmt: str, data_type: str, internal_type: str) -> tuple[int, int]:
+    """Use the texture storage to select integer transfers and the source type to read the buffer."""
+    if internal_type in ("i", "I") and fmt not in ("D", "DS"):
+        if data_type in ("f", "d"):
+            raise TextureFormatError("Floating-point data cannot be uploaded to an integer texture.")
+        fmt += "I"
     gl_format = _api_pixel_formats.get(fmt)
-    if gl_format is None:
-        msg = f"Unsupported WebGL pixel format {fmt!r}."
+    gl_type = _data_types.get(data_type)
+    if gl_format is None or gl_type is None:
+        msg = f"Unsupported WebGL pixel format {fmt!r} or component data type {data_type!r}."
         raise TextureFormatError(msg)
-    return gl_format, GL_UNSIGNED_BYTE  # Eventually support others through ImageData.
+    return gl_format, gl_type
 
 
 def _normalize_upload_format(data_format: str) -> str:
     """Normalize an image format string into a WebGL-supported upload format."""
+    if data_format in _api_pixel_formats and data_format.endswith("I"):
+        return data_format[:-1]
     if data_format not in _api_pixel_formats:
         normalized_format = {
             1: 'R',
@@ -349,7 +386,17 @@ class WebGLCompressedTexture(CompressedTexture["WebGL2SurfaceContext"]):
 def _get_pixel_format(image_data: ImageData) -> tuple[int, int]:
     """Determine the pixel format from format string for the Graphics API."""
     data_format = _normalize_upload_format(image_data.format)
-    return _get_gl_format_and_type(data_format)
+    return _get_gl_format_and_type(data_format, image_data.data_type, image_data.data_type)
+
+
+def _pixel_view(view: Any, image: ImageData) -> Any:
+    """Interpret the raw buffer using the transfer type WebGL expects."""
+    if image.data_type == "B":
+        return view
+    if view.byteOffset % image.component_size:
+        # JavaScript typed arrays require an aligned start even for a byte slice.
+        view = view.slice()
+    return _component_types[image.data_type].new(view.buffer, view.byteOffset, view.byteLength // image.component_size)
 
 
 class WebGLTexture(Texture["WebGL2SurfaceContext"]):
@@ -376,7 +423,7 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
                  address_mode: AddressMode = AddressMode.REPEAT,
                  anisotropic_level: int = 0,
                  *,
-                 key: TextureKey | None = None):
+                 key: TextureKey | None = None) -> None:
         super().__init__(width, height, handle, tex_type, internal_format, internal_format_size, internal_format_type,
                          filters, address_mode, anisotropic_level, key=key)
         self._context = context
@@ -384,9 +431,27 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
         self.target = texture_map[self.tex_type]
         self._gl_min_filter = texture_map[self.min_filter]
         self._gl_mag_filter = texture_map[self.mag_filter]
+        try:
+            transfer_type = _transfer_types[internal_format_type][internal_format_size]
+        except KeyError:
+            msg = f"Unsupported WebGL texture type {internal_format_type!r} with {internal_format_size}-bit components."
+            raise TextureFormatError(msg) from None
+        normalized_16 = internal_format_size == 16 and internal_format_type in ("b", "B", "h", "H")
+        if normalized_16 and (not context.info.have_extension("EXT_texture_norm16")
+                              or not self._gl.getExtension("EXT_texture_norm16")):
+            raise TextureFormatError("Normalized 16-bit WebGL textures require EXT_texture_norm16.")
         self._gl_internal_format = _get_internal_format(internal_format, internal_format_size, internal_format_type)
-        self._gl_allocation_type = _data_types[internal_format_type]
-        self._allocation_component_type = _component_types[internal_format_type]
+        if internal_format_type in ("b", "h"):
+            self._gl_internal_format = _signed_normalized_formats[self._gl_internal_format]
+        self._gl_allocation_type = _data_types[transfer_type]
+        self._allocation_component_type = _component_types[transfer_type]
+
+    def _validate_upload_type(self, gl_type: int) -> None:
+        if gl_type != self._gl_allocation_type:
+            expected = _transfer_types[self.internal_format_type][self.internal_format_size]
+            msg = (f"A {self.internal_format_size}-bit WebGL texture of type {self.internal_format_type!r} "
+                   f"requires image components of type {expected!r}.")
+            raise TextureFormatError(msg)
 
     def delete(self) -> None:
         """Delete this texture and the memory it occupies.
@@ -423,20 +488,18 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
     def _delete_resource(self) -> None:
         self.delete()
 
-    def _begin_upload(self, image_data: ImageData | ImageDataRegion) -> None:
-        align, row_length = self._get_image_alignment(image_data)
-
+    def _begin_upload(self, region: ImageDataRegion | None, align: int, row_length: int) -> None:
         self._gl.pixelStorei(GL_UNPACK_ALIGNMENT, align)
         if not self._context.info.pixel_transfer.unpack_row_length:
             return
 
         self._gl.pixelStorei(GL_UNPACK_ROW_LENGTH, row_length)
 
-        if isinstance(image_data, ImageDataRegion):
-            self._gl.pixelStorei(GL_UNPACK_SKIP_PIXELS, image_data.x)
-            self._gl.pixelStorei(GL_UNPACK_SKIP_ROWS, image_data.y)
+        if region is not None:
+            self._gl.pixelStorei(GL_UNPACK_SKIP_PIXELS, region.x)
+            self._gl.pixelStorei(GL_UNPACK_SKIP_ROWS, region.y)
             if self.target in (GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY):
-                self._gl.pixelStorei(GL_UNPACK_IMAGE_HEIGHT, image_data.y + image_data.height)
+                self._gl.pixelStorei(GL_UNPACK_IMAGE_HEIGHT, region.y + region.height)
 
     def _end_upload(self, image_data: ImageData | ImageDataRegion) -> None:
         if not self._context.info.pixel_transfer.unpack_row_length:
@@ -482,32 +545,19 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
     def _update_subregion(self, image_data: ImageData | ImageDataRegion, x: int, y: int, z: int,
                           level: int = 0) -> None:
         layered = self.target in (GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY)
-        upload_fmt = image_data.format
-        upload_pitch = abs(image_data._current_pitch)
-
-        # WebGL is strict about sub-image format compatibility. Convert only
-        # when the source format cannot be uploaded to this texture directly.
-        desired_fmt = _normalize_upload_format(self.internal_format.value)
-        if _normalize_upload_format(upload_fmt) != desired_fmt or upload_fmt not in _api_pixel_formats:
-            upload_fmt = desired_fmt
-            upload_pitch = image_data.width * len(upload_fmt)
-
-        if layered or not self._context.info.pixel_transfer.unpack_row_length:
-            upload_pitch = image_data.width * len(upload_fmt)
-            data = image_data.get_bytes(upload_fmt, upload_pitch)
-        else:
-            data = image_data.convert(upload_fmt, upload_pitch)
-        fmt, gl_type = _get_gl_format_and_type(upload_fmt)
-
-        with zero_copy(data) as js_array:
+        upload_fmt = _normalize_upload_format(image_data.format)
+        if upload_fmt != self.internal_format.value:
+            upload_fmt = _normalize_upload_format(self.internal_format.value)
+        fmt, gl_type = _get_gl_format_and_type(upload_fmt, image_data.data_type, self.internal_format_type)
+        self._validate_upload_type(gl_type)
+        data, align, row_length, region = self._get_upload_data(
+            image_data, upload_fmt, unpack_row_length=self._context.info.pixel_transfer.unpack_row_length,
+        )
+        self._begin_upload(region, align, row_length)
+        with zero_copy(data) as view:
+            js_array = _pixel_view(view, image_data)
             if layered:
-                # The packed rows already contain just the requested region.
-                self._gl.pixelStorei(GL_UNPACK_ALIGNMENT, 1)
-                self._gl.pixelStorei(GL_UNPACK_ROW_LENGTH, 0)
-                self._gl.pixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0)
                 self._gl.pixelStorei(GL_UNPACK_SKIP_IMAGES, 0)
-                self._gl.pixelStorei(GL_UNPACK_SKIP_PIXELS, 0)
-                self._gl.pixelStorei(GL_UNPACK_SKIP_ROWS, 0)
                 self._gl.texSubImage3D(
                     self.target, level, x, y, z, image_data.width, image_data.height, 1, fmt, gl_type, js_array,
                 )
@@ -550,40 +600,33 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
         ctx = context or pyglet.graphics.api.core.current_context
         gl = ctx.gl
 
+        pixel_fmt = _normalize_upload_format(image_data.format)
+        gl_pfmt, gl_type = _get_pixel_format(image_data)
+
         tex_id = gl.createTexture()
         target = texture_map[tex_type]
-        gl.bindTexture(target, tex_id)
 
         texture = cls(ctx, image_data.width, image_data.height, tex_id, tex_type,
-                      ComponentFormat(image_data.format), internal_format_size, image_data.data_type, filters,
+                      ComponentFormat(pixel_fmt), internal_format_size, image_data.data_type, filters,
                       address_mode, anisotropic_level)
+        texture._validate_upload_type(gl_type)
+        image_bytes, align, row_length, region = cls._get_upload_data(
+            image_data, pixel_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
+        )
+        gl.bindTexture(target, tex_id)
 
         gl.texParameteri(target, GL_TEXTURE_MIN_FILTER, texture._gl_min_filter)
         gl.texParameteri(target, GL_TEXTURE_MAG_FILTER, texture._gl_mag_filter)
 
-        pixel_fmt = _normalize_upload_format(image_data.format)
-        image_bytes = image_data.get_bytes(pixel_fmt, image_data.width * len(pixel_fmt))
-        gl_pfmt, gl_type = _get_gl_format_and_type(pixel_fmt)
-
-        align, _ = texture._get_image_alignment(image_data)
-
-        gl.pixelStorei(GL_UNPACK_ALIGNMENT, align)
-        if ctx.info.pixel_transfer.unpack_row_length:
-            # get_bytes above always returns tightly packed rows.
-            gl.pixelStorei(GL_UNPACK_ROW_LENGTH, 0)
-
-        with zero_copy(image_bytes) as js_array:
-            gl.texImage2D(
-                target,
-                0,
-                texture._gl_internal_format,
-                image_data.width,
-                image_data.height,
-                0,
-                gl_pfmt,
-                gl_type,
-                js_array,
-            )
+        try:
+            texture._begin_upload(region, align, row_length)
+            with zero_copy(image_bytes) as js_array:
+                gl.texImage2D(
+                    target, 0, texture._gl_internal_format, image_data.width, image_data.height, 0,
+                    gl_pfmt, gl_type, _pixel_view(js_array, image_data),
+                )
+        finally:
+            texture._end_upload(image_data)
         gl.flush()
         texture._mark_mipmap_valid(0)
         return texture
@@ -789,9 +832,9 @@ class WebGLTexture3D(_WebGLLayeredTexture, _Texture3DShared[WebGLTextureRegion, 
 
         tex_id = gl.createTexture()
         target = texture_map[TextureType.TYPE_3D]
-        gl.bindTexture(target, tex_id)
         texture = cls(ctx, item_width, item_height, tex_id, TextureType.TYPE_3D, internal_format, internal_format_size,
                              internal_format_type, filters, address_mode, anisotropic_level)
+        gl.bindTexture(target, tex_id)
         gl.texParameteri(target, GL_TEXTURE_MIN_FILTER, texture._gl_min_filter)
         gl.texParameteri(target, GL_TEXTURE_MAG_FILTER, texture._gl_mag_filter)
 

@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import struct
+from ctypes import c_float, c_uint32
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pyglet
 import pytest
 
 from pyglet.enums import ComponentFormat
 from pyglet.window import Window
+
+if TYPE_CHECKING:
+    from typing import Any
+
+    from pyglet.customtypes import DataTypes
 
 
 @pytest.mark.parametrize("texture_class", ["Texture3D", "TextureArray"])
@@ -78,6 +86,226 @@ def test_integer_texture_allocation(webgl_window, data_type, values, blank_data,
     finally:
         gl.bindFramebuffer(gl.FRAMEBUFFER, previous_framebuffer)
         gl.deleteFramebuffer(framebuffer)
+        texture.delete()
+
+
+@pytest.mark.parametrize("data_type", ["f", "I"])
+@pytest.mark.parametrize("buffer_kind", ["bytes", "unaligned", "ctypes"])
+def test_typed_texture_creation_and_region_upload(webgl_window: Window, data_type: DataTypes, buffer_kind: str) -> None:
+    import js  # noqa: PLC0415
+
+    context = webgl_window.context
+    gl = context.gl
+    if data_type == "f" and not gl.getExtension("EXT_color_buffer_float"):
+        pytest.skip("Reading a floating-point texture requires EXT_color_buffer_float.")
+    values = tuple(range(16))
+    data = struct.pack(f"16{data_type}", *values)
+    if buffer_kind == "unaligned":
+        data = memoryview(b"x" + data)[1:]
+    elif buffer_kind == "ctypes":
+        component = c_float if data_type == "f" else c_uint32
+        data = (component * 16)(*values)
+    image = pyglet.image.ImageData(2, 2, "RGBA", data, data_type=data_type)
+    texture = pyglet.graphics.Texture.create_from_image(
+        image, internal_format_size=32, filters=pyglet.enums.TextureFilter.NEAREST, context=context,
+    )
+    framebuffer = gl.createFramebuffer()
+    previous = gl.getParameter(gl.FRAMEBUFFER_BINDING)
+    try:
+        texture.bind()
+        texture.upload(image.get_region(1, 0, 1, 2), 0, 0, 0)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture.target, texture.handle, 0)
+        assert gl.checkFramebufferStatus(gl.FRAMEBUFFER) == gl.FRAMEBUFFER_COMPLETE
+        if data_type == "f":
+            pixels = js.Float32Array.new(16)
+            gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.FLOAT, pixels)
+        else:
+            pixels = js.Uint32Array.new(16)
+            gl.readPixels(0, 0, 2, 2, gl.RGBA_INTEGER, gl.UNSIGNED_INT, pixels)
+        assert gl.getError() == gl.NO_ERROR
+        assert tuple(pixels.to_py()) == values[4:8] * 2 + values[12:] * 2
+    finally:
+        gl.bindFramebuffer(gl.FRAMEBUFFER, previous)
+        gl.deleteFramebuffer(framebuffer)
+        texture.delete()
+
+
+@pytest.mark.parametrize(("storage", "source", "values"), [
+    ("i", "b", (-128, -1, 0, 127)),
+    ("I", "B", (0, 1, 128, 255)),
+    ("i", "h", (-32768, -1, 0, 32767)),
+    ("I", "H", (0, 1, 32768, 65535)),
+])
+@pytest.mark.parametrize("kind", ["2d", "3d", "array"])
+def test_integer_texture_upload_width(webgl_window: Window, storage: str, source: DataTypes,
+                                      values: tuple[int, ...], kind: str) -> None:
+    """The storage width determines both the allocation and the permitted image component type."""
+    import js  # noqa: PLC0415
+
+    context = webgl_window.context
+    gl = context.gl
+    texture_class = {"2d": pyglet.graphics.Texture, "3d": pyglet.graphics.Texture3D,
+                     "array": pyglet.graphics.TextureArray}[kind]
+    options: dict[str, Any] = {"max_depth": 2} if kind == "array" else {}
+    if kind == "3d":
+        options["tex_type"] = pyglet.enums.TextureType.TYPE_3D
+    texture = texture_class.create(
+        2, 2, internal_format_size=8 * struct.calcsize(source), internal_format_type=storage,
+        filters=pyglet.enums.TextureFilter.NEAREST, blank_data=True, context=context, **options,
+    )
+    framebuffer = gl.createFramebuffer()
+    previous = gl.getParameter(gl.FRAMEBUFFER_BINDING)
+    layer = 1 if kind == "array" else 0
+    try:
+        texture.init_mipmaps(2)
+        assert gl.getError() == gl.NO_ERROR
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
+        for level, width in enumerate((2, 1)):
+            if kind == "2d":
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture.target, texture.handle, level)
+            else:
+                gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture.handle, level, layer)
+            assert gl.checkFramebufferStatus(gl.FRAMEBUFFER) == gl.FRAMEBUFFER_COMPLETE
+            expected = values * (width * width)
+            pixels = (js.Int32Array if storage == "i" else js.Uint32Array).new(len(expected))
+            read_type = gl.INT if storage == "i" else gl.UNSIGNED_INT
+            gl.readPixels(0, 0, width, width, gl.RGBA_INTEGER, read_type, pixels)
+            assert tuple(pixels.to_py()) == (0,) * len(expected)
+
+            pixel = struct.pack(f"4{source}", *values)
+            row = bytes(len(pixel)) + pixel * width
+            image = pyglet.image.ImageData(width + 1, width, "RGBA", row * width, data_type=source)
+            texture.upload(image.get_region(1, 0, width, width), 0, 0, layer, level=level)
+            gl.readPixels(0, 0, width, width, gl.RGBA_INTEGER, read_type, pixels)
+            assert gl.getError() == gl.NO_ERROR
+            assert tuple(pixels.to_py()) == expected
+    finally:
+        gl.bindFramebuffer(gl.FRAMEBUFFER, previous)
+        gl.deleteFramebuffer(framebuffer)
+        texture.delete()
+
+
+def test_signed_rgb_upload(webgl_window: Window) -> None:
+    """Expanding signed RGB to RGBA must produce a positive, opaque alpha."""
+    import js  # noqa: PLC0415
+
+    context = webgl_window.context
+    gl = context.gl
+    image = pyglet.image.ImageData(1, 1, "RGB", struct.pack("3b", -128, 0, 100), data_type="b")
+    texture = pyglet.graphics.Texture.create(
+        1, 1, internal_format_type="i", internal_format_size=8,
+        filters=pyglet.enums.TextureFilter.NEAREST, context=context,
+    )
+    framebuffer = gl.createFramebuffer()
+    previous = gl.getParameter(gl.FRAMEBUFFER_BINDING)
+    try:
+        assert gl.getError() == gl.NO_ERROR
+        texture.bind()
+        texture.upload(image, 0, 0, 0)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture.target, texture.handle, 0)
+        assert gl.checkFramebufferStatus(gl.FRAMEBUFFER) == gl.FRAMEBUFFER_COMPLETE
+        pixels = js.Int32Array.new(4)
+        gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.INT, pixels)
+        assert gl.getError() == gl.NO_ERROR
+        assert tuple(pixels.to_py()) == (-128, 0, 100, 127)
+    finally:
+        gl.bindFramebuffer(gl.FRAMEBUFFER, previous)
+        gl.deleteFramebuffer(framebuffer)
+        texture.delete()
+
+
+@pytest.mark.parametrize("data_type", ["h", "H"])
+def test_normalized_short_texture_requires_extension(webgl_window: Window, data_type: DataTypes) -> None:
+    context = webgl_window.context
+    gl = context.gl
+    values = (-32767, -1, 0, 32767) if data_type == "h" else (0, 1, 32768, 65535)
+    image = pyglet.image.ImageData(1, 1, "RGBA", struct.pack(f"4{data_type}", *values), data_type=data_type)
+    if not context.info.have_extension("EXT_texture_norm16"):
+        with pytest.raises(pyglet.graphics.TextureFormatError, match="EXT_texture_norm16"):
+            pyglet.graphics.Texture.create_from_image(image, internal_format_size=16, context=context)
+        return
+
+    texture = pyglet.graphics.Texture.create_from_image(image, internal_format_size=16, context=context)
+    try:
+        extension = gl.getExtension("EXT_texture_norm16")
+        expected = extension.RGBA16_SNORM_EXT if data_type == "h" else extension.RGBA16_EXT
+        assert texture._gl_internal_format == expected  # noqa: SLF001
+        texture.upload(image, 0, 0, 0)
+        assert gl.getError() == gl.NO_ERROR
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize(("storage", "bits", "source"), [
+    ("B", 8, "H"), ("i", 16, "H"), ("I", 16, "i"), ("I", 16, "I"), ("i", 32, "h"),
+])
+def test_mismatched_texture_transfer_raises(webgl_window: Window, storage: str, bits: int, source: DataTypes) -> None:
+    image = pyglet.image.ImageData(1, 1, "RGBA", bytes(4 * struct.calcsize(source)), data_type=source)
+    texture = pyglet.graphics.Texture.create(
+        1, 1, internal_format_type=storage, internal_format_size=bits, context=webgl_window.context,
+    )
+    try:
+        with pytest.raises(pyglet.graphics.TextureFormatError):
+            texture.upload(image, 0, 0, 0)
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize(("data_type", "bits"), [("H", 8), ("h", 8), ("I", 16), ("i", 16), ("q", 16)])
+def test_invalid_typed_texture_creation(webgl_window: Window, data_type: DataTypes, bits: int) -> None:
+    image = pyglet.image.ImageData(1, 1, "RGBA", bytes(4 * struct.calcsize(data_type)), data_type=data_type)
+    with pytest.raises(pyglet.graphics.TextureFormatError):
+        pyglet.graphics.Texture.create_from_image(image, internal_format_size=bits, context=webgl_window.context)
+
+
+@pytest.mark.parametrize("array", [False, True])
+def test_odd_width_short_allocation(webgl_window: Window, array: bool) -> None:
+    """Blank R16UI rows and mipmaps are tightly packed, even after an aligned upload."""
+    context = webgl_window.context
+    gl = context.gl
+    previous = gl.getParameter(gl.UNPACK_ALIGNMENT)
+    texture_class = pyglet.graphics.TextureArray if array else pyglet.graphics.Texture
+    source = pyglet.graphics.Texture.create(2, 2, context=context)
+    image = pyglet.image.ImageData(2, 2, "RGBA", bytes(16))
+    try:
+        source.bind()
+        source.upload(image, 0, 0, 0)
+        assert gl.getError() == gl.NO_ERROR
+        texture = texture_class.create(
+            3, 4, internal_format=ComponentFormat.R, internal_format_type="I", internal_format_size=16,
+            context=context, blank_data=True, **({"max_depth": 2} if array else {}),
+        )
+        try:
+            assert gl.getError() == gl.NO_ERROR
+            source.bind()
+            source.upload(image, 0, 0, 0)
+            assert gl.getError() == gl.NO_ERROR
+            texture.init_mipmaps(2)
+            assert gl.getError() == gl.NO_ERROR
+        finally:
+            texture.delete()
+    finally:
+        source.delete()
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, previous)
+
+
+def test_signed_texture_format_preserves_renderbuffer_storage(webgl_window: Window) -> None:
+    """Creating a signed byte texture must not require EXT_render_snorm for RGBA8 renderbuffers."""
+    context = webgl_window.context
+    gl = context.gl
+    image = pyglet.image.ImageData(1, 1, "RGBA", bytes((0, 127, 128, 255)), data_type="b")
+    texture = pyglet.graphics.Texture.create_from_image(image, context=context)
+    try:
+        assert gl.getError() == gl.NO_ERROR
+        buffer = pyglet.graphics.Renderbuffer(1, 1, ComponentFormat.RGBA, 8, data_type="b", context=context)
+        try:
+            buffer.bind()
+            assert gl.getRenderbufferParameter(gl.RENDERBUFFER, gl.RENDERBUFFER_INTERNAL_FORMAT) == gl.RGBA8
+        finally:
+            buffer.delete()
+    finally:
         texture.delete()
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from ctypes import Array
 from typing import Any, Iterator
 
 import js  # noqa: F821
@@ -66,7 +67,7 @@ def zero_copy(data: Any) -> Iterator[js.Uint8Array]:
     JavaScript typed arrays already meet that requirement and are yielded
     unchanged.
     """
-    if not isinstance(data, (bytes, bytearray, memoryview)):
+    if not isinstance(data, (bytes, bytearray, memoryview, Array)):
         yield data
         return
 

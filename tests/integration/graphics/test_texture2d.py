@@ -1,12 +1,15 @@
 import unittest
+from ctypes import c_ubyte
+from unittest.mock import patch
 
 import pyglet
 import pytest
 
 from pyglet.enums import AddressMode, ComponentFormat, TextureFilter, TextureType
-from pyglet.graphics import Texture, PixelData, TextureAtlas
+from pyglet.graphics import Texture, PixelData, Texture3D, TextureArray, TextureAtlas
 from pyglet.image import ImageData
 from pyglet.window import Window
+from tests.annotations import GraphicsAPIGroups, skip_graphics_api
 
 
 def colorbyte(color):
@@ -130,6 +133,97 @@ def test_texture_regions_have_their_root_texture_as_owner(test_window):
     assert nested_region.owner is texture
     assert atlas.texture.owner is atlas.texture
     assert atlas_region.owner is atlas.texture
+
+
+@pytest.mark.parametrize("buffer_kind", ["bytes", "bytearray", "readonly", "writable", "strided", "ctypes"])
+@pytest.mark.parametrize("layout", [
+    "padded", "region",
+    pytest.param("3d", marks=skip_graphics_api(GraphicsAPIGroups.GL2)),
+    pytest.param("array", marks=skip_graphics_api(GraphicsAPIGroups.GL2)),
+])
+def test_texture_buffer_upload(test_window: Window, buffer_kind: str, layout: str) -> None:
+    """Direct transfers must support the backing buffer as well as the row layout."""
+    test_window.switch_to()
+    context = test_window.context
+    raw = bytes(range(80))
+    if buffer_kind == "bytearray":
+        data = bytearray(raw)
+    elif buffer_kind == "readonly":
+        data = memoryview(raw)
+    elif buffer_kind == "writable":
+        data = memoryview(bytearray(b"prefix" + raw))[6:]
+    elif buffer_kind == "strided":
+        data = memoryview(bytearray(2 * len(raw)))[::2]
+        data[:] = raw
+    elif buffer_kind == "ctypes":
+        data = (c_ubyte * len(raw)).from_buffer_copy(raw)
+    else:
+        data = raw
+
+    if layout == "padded":
+        image = ImageData(3, 2, "RGBA", data, pitch=20)
+        expected = raw[:12] + raw[20:32]
+    else:
+        image = ImageData(5, 4, "RGBA", data).get_region(1, 1, 3, 2)
+        expected = raw[24:36] + raw[44:56]
+    if layout == "3d":
+        texture = Texture3D.create(3, 2, tex_type=TextureType.TYPE_3D, context=context)
+    elif layout == "array":
+        texture = TextureArray.create(3, 2, max_depth=1, context=context)
+    else:
+        texture = Texture.create_from_image(image, context=context)
+    try:
+        if layout in ("3d", "array"):
+            texture.bind()
+            texture.upload(image, 0, 0, 0)
+        assert bytes(texture.fetch().get_bytes("RGBA", 12)) == expected
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize(("fmt", "pitch", "region"), [
+    ("RGBA", 20, False),  # Whole-pixel padding.
+    ("RGB", 10, False),   # One byte of alignment padding.
+    ("RGBA", 24, True),   # Both row and pixel offsets in a padded parent.
+])
+def test_create_from_image_direct_upload(test_window: Window, fmt: str, pitch: int, region: bool) -> None:
+    """Creation should use the original rows when the backend can describe their layout."""
+    test_window.switch_to()
+    context = test_window.context
+    data = bytes(range(pitch * (4 if region else 2)))
+    if region:
+        image = ImageData(5, 4, fmt, data, pitch=pitch).get_region(1, 1, 3, 2)
+        start = pitch + len(fmt)
+    else:
+        image = ImageData(3, 2, fmt, data, pitch=pitch)
+        start = 0
+    row_bytes = 3 * len(fmt)
+    expected = data[start:start + row_bytes] + data[start + pitch:start + pitch + row_bytes]
+
+    with patch.object(image, "get_bytes", wraps=image.get_bytes) as get_bytes, \
+            patch.object(image, "convert", wraps=image.convert) as convert:
+        texture = Texture.create_from_image(image, context=context)
+    try:
+        assert bytes(texture.fetch().get_bytes(fmt, row_bytes)) == expected
+        if context.info.pixel_transfer.unpack_row_length:
+            get_bytes.assert_not_called()
+            convert.assert_not_called()
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize("pitch", [11, -10])
+def test_create_from_image_repacked_rows(test_window: Window, pitch: int) -> None:
+    """Preserve row order and exclude padding when the source cannot be uploaded directly."""
+    test_window.switch_to()
+    rows = [bytes(range(9)), bytes(range(9, 18))]
+    padding = bytes([255]) * (abs(pitch) - 9)
+    data = b"".join(row + padding for row in (rows if pitch > 0 else reversed(rows)))
+    texture = Texture.create_from_image(ImageData(3, 2, "RGB", data, pitch=pitch), context=test_window.context)
+    try:
+        assert bytes(texture.fetch().get_bytes("RGB", 9)) == b"".join(rows)
+    finally:
+        texture.delete()
 
 
 @pytest.mark.parametrize('use_region', [False, True])

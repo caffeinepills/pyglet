@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from pyglet.customtypes import CType, DataTypes
     from pyglet.graphics.api.gl.framebuffer import GLFramebuffer
     from pyglet.graphics.resource import TextureKey
+    from pyglet.image.base import ImageBuffer
 
 
 class GLPixelReadback(PixelReadback[OpenGLSurfaceContext]):
@@ -320,10 +321,15 @@ _integer_allocation_types = {
 }
 
 
-def _get_gl_format_and_type(fmt: str, data_type: str) -> tuple[int, int]:
+def _get_gl_format_and_type(fmt: str, data_type: str, internal_type: str) -> tuple[int, int]:
+    """Use the texture storage to select integer transfers and the source type to read the buffer."""
+    if internal_type in ("i", "I") and fmt not in ("D", "DS"):
+        if data_type in ("f", "d"):
+            raise TextureFormatError("Floating-point data cannot be uploaded to an integer texture.")
+        fmt = {"L": "R", "LA": "RG"}.get(fmt, fmt) + "I"
     gl_format = _api_pixel_formats.get(fmt)
     gl_type = _data_types.get(data_type)
-    if gl_format is None or gl_type is None:
+    if gl_format is None or gl_type is None or data_type == "d":
         msg = f"Unsupported pixel format {fmt!r} or component data type {data_type!r}."
         raise TextureFormatError(msg)
     return gl_format, gl_type
@@ -332,6 +338,8 @@ def _get_gl_format_and_type(fmt: str, data_type: str) -> tuple[int, int]:
 def _normalize_upload_format(data_format: str) -> str:
     """Normalize an image format string into a supported upload format."""
     fmt = data_format
+    if fmt in _api_pixel_formats and fmt.endswith("I"):
+        return fmt[:-1]
     if fmt not in _api_pixel_formats:
         normalized_format = {
             1: 'R',
@@ -348,19 +356,23 @@ def _normalize_upload_format(data_format: str) -> str:
 
 def _get_upload_format(context: OpenGLSurfaceContext, data_format: str) -> str:
     """Return a component order that the active backend can upload directly."""
+    data_format = _normalize_upload_format(data_format)
     if not context.info.pixel_transfer.bgra_upload:
         if data_format == "BGRA":
             return "RGBA"
         if data_format == "BGR":
             return "RGB"
-    return _normalize_upload_format(data_format)
+    return data_format
 
 
-def _get_pixel_format(image_data: ImageData) -> tuple[int, int]:
-    """Determine the pixel format from format string for the Graphics API."""
-    data_format = _normalize_upload_format(image_data.format)
-    fmt, gl_type = _get_gl_format_and_type(data_format, image_data.data_type)
-    return fmt, gl_type
+def _upload_buffer(data: ImageBuffer) -> bytes | Array:
+    """Expose writable Python buffers to ctypes without copying their pixels."""
+    if isinstance(data, (bytearray, memoryview)):
+        view = memoryview(data)
+        if view.readonly:
+            return view.tobytes()
+        return (GLubyte * view.nbytes).from_buffer(view)
+    return data
 
 
 class GLTexture(Texture[OpenGLSurfaceContext]):
@@ -440,18 +452,16 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
             self._context.delete_texture(self._handle)
             self._handle = None
 
-    def _begin_upload(self, image_data: ImageData | ImageDataRegion) -> None:
-        align, row_length = self._get_image_alignment(image_data)
-
+    def _begin_upload(self, region: ImageDataRegion | None, align: int, row_length: int) -> None:
         self._context.glPixelStorei(GL_UNPACK_ALIGNMENT, align)
         if not self._context.info.pixel_transfer.unpack_row_length:
             return
 
         self._context.glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length)
 
-        if isinstance(image_data, ImageDataRegion):
-            self._context.glPixelStorei(GL_UNPACK_SKIP_PIXELS, image_data.x)
-            self._context.glPixelStorei(GL_UNPACK_SKIP_ROWS, image_data.y)
+        if region is not None:
+            self._context.glPixelStorei(GL_UNPACK_SKIP_PIXELS, region.x)
+            self._context.glPixelStorei(GL_UNPACK_SKIP_ROWS, region.y)
 
     def _end_upload(self, image_data: ImageData | ImageDataRegion) -> None:
         if not self._context.info.pixel_transfer.unpack_row_length:
@@ -529,12 +539,17 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         """
         ctx = context or pyglet.graphics.api.core.current_context
 
+        pixel_fmt = _get_upload_format(ctx, image_data.format)
+        gl_pfmt, gl_type = _get_gl_format_and_type(pixel_fmt, image_data.data_type, image_data.data_type)
+        image_bytes, align, row_length, region = cls._get_upload_data(
+            image_data, pixel_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
+        )
+
         tex_id = GLuint()
         ctx.glGenTextures(1, byref(tex_id))
         target = texture_map[tex_type]
         ctx.glBindTexture(target, tex_id.value)
 
-        pixel_fmt = _get_upload_format(ctx, image_data.format)
         texture = cls(ctx, image_data.width, image_data.height, tex_id.value, tex_type,
                       ComponentFormat(pixel_fmt), internal_format_size, image_data.data_type, filters,
                       address_mode, anisotropic_level)
@@ -542,27 +557,16 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         ctx.glTexParameteri(target, GL_TEXTURE_MIN_FILTER, texture._gl_min_filter)
         ctx.glTexParameteri(target, GL_TEXTURE_MAG_FILTER, texture._gl_mag_filter)
 
-        image_bytes = image_data.get_bytes(pixel_fmt, image_data.width * len(pixel_fmt))
-        gl_pfmt, gl_type = _get_gl_format_and_type(pixel_fmt, image_data.data_type)
-
         # !!! Better place for this?
         if pixel_fmt in ("L", "LA"):
             texture._swizzle_legacy_fmts(pixel_fmt)
 
-        align, _ = texture._get_image_alignment(image_data)
-
-        ctx.glPixelStorei(GL_UNPACK_ALIGNMENT, align)
-        if ctx.info.pixel_transfer.unpack_row_length:
-            # get_bytes above always returns tightly packed rows.
-            ctx.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
-
-        ctx.glTexImage2D(target, 0,
-                         texture._gl_internal_format,
-                         image_data.width, image_data.height,
-                         0,
-                         gl_pfmt,
-                         gl_type,
-                         image_bytes)
+        try:
+            texture._begin_upload(region, align, row_length)
+            ctx.glTexImage2D(target, 0, texture._gl_internal_format,
+                             image_data.width, image_data.height, 0, gl_pfmt, gl_type, _upload_buffer(image_bytes))
+        finally:
+            texture._end_upload(image_data)
         ctx.glFlush()
         texture._mark_mipmap_valid(0)
         return texture
@@ -758,36 +762,25 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
 
     def _update_subregion(self, image_data: ImageData | ImageDataRegion, x: int, y: int, z: int,
                           level: int = 0) -> None:
-        data_pitch = abs(image_data._current_pitch)
+        ctx = self._context
+        upload_fmt = _get_upload_format(ctx, image_data.format)
+        if ctx.info.get_opengl_api() in (GraphicsAPI.OPENGL_ES_2, GraphicsAPI.OPENGL_ES_3):
+            upload_fmt = self.internal_format.value
 
-        api = self._context.info.get_opengl_api()
-        upload_fmt = _get_upload_format(self._context, image_data.format)
-        upload_pitch = data_pitch
-
-        # GLES drivers can be strict about sub-image upload format compatibility.
-        # Match upload format to the texture's component format.
-        if api in (GraphicsAPI.OPENGL_ES_2, GraphicsAPI.OPENGL_ES_3):
-            desired_fmt = self.internal_format.value
-            if desired_fmt != upload_fmt:
-                upload_fmt = desired_fmt
-                upload_pitch = image_data.width * len(upload_fmt)
-
-        # Get data in required format (hopefully will be the same format it's already
-        # in, unless that's an obscure format, upside-down or the driver is old).
-        if self._context.info.pixel_transfer.unpack_row_length:
-            data = image_data.convert(upload_fmt, upload_pitch)
+        fmt, gl_type = _get_gl_format_and_type(upload_fmt, image_data.data_type, self.internal_format_type)
+        data, align, row_length, region = self._get_upload_data(
+            image_data, upload_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
+        )
+        data = _upload_buffer(data)
+        self._begin_upload(region, align, row_length)
+        if self.tex_type in (TextureType.TYPE_3D, TextureType.TYPE_2D_ARRAY):
+            ctx.glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0)
+            ctx.glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0)
+            ctx.glTexSubImage3D(self.target, level, x, y, z, image_data.width, image_data.height, 1,
+                                fmt, gl_type, data)
         else:
-            upload_pitch = image_data.width * len(upload_fmt)
-            data = image_data.get_bytes(upload_fmt, upload_pitch)
+            ctx.glTexSubImage2D(self.target, level, x, y, image_data.width, image_data.height, fmt, gl_type, data)
 
-        upload_fmt = _normalize_upload_format(upload_fmt)
-        fmt, gl_type = _get_gl_format_and_type(upload_fmt, image_data.data_type)
-
-        self._context.glTexSubImage2D(self.target, level,
-                                      x, y,
-                                      image_data.width, image_data.height,
-                                      fmt, gl_type,
-                                      data)
 
 class GLTextureRegion(TextureRegion[OpenGLSurfaceContext], GLTexture):
     """A rectangular region of a texture, presented as if it were a separate texture."""
@@ -827,31 +820,6 @@ class _GLLayeredTexture:
                                    _get_base_format(self.internal_format, self.internal_format_type),
                                    self._gl_allocation_type,
                                    data)
-
-    def _update_subregion(self, image_data: ImageData | ImageDataRegion, x: int, y: int, z: int,
-                          level: int = 0) -> None:
-        ctx = self._context
-        data_format = image_data.format
-        fmt, gl_type = _get_pixel_format(image_data)
-
-        if image_data.data_type in ("B", "b") and not data_format.endswith("I"):
-            # Extract tightly packed, bottom-up rows before clearing the source-region offsets.
-            data = image_data.get_bytes(data_format, image_data.width * len(data_format))
-            ctx.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
-            if ctx.info.pixel_transfer.unpack_row_length:
-                ctx.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
-                ctx.glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0)
-                ctx.glPixelStorei(GL_UNPACK_SKIP_ROWS, 0)
-        else:
-            data = image_data.convert(data_format, abs(image_data._current_pitch))
-
-        ctx.glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0)
-        ctx.glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0)
-        ctx.glTexSubImage3D(self.target, level,
-                            x, y, z,
-                            image_data.width, image_data.height, 1,
-                            fmt, gl_type,
-                            data)
 
 
 class GLTexture3D(_GLLayeredTexture, _Texture3DShared[GLTextureRegion, OpenGLSurfaceContext],
