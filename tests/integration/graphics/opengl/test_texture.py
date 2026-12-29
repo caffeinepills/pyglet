@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from contextlib import ExitStack
 from ctypes import Array, byref, c_float, c_int, c_uint, c_ushort, sizeof
 from typing import TYPE_CHECKING
 
@@ -254,6 +255,57 @@ def test_typed_texture_allocation(test_window: Window, kind: str, storage: str, 
         assert tuple(texture.read_pixels(level=1).data) == (0, 0, 0, 0)
     finally:
         texture.delete()
+
+
+@pytest.mark.parametrize(("data_type", "values"), [
+    ("i", tuple(range(-70000, -69976))),
+    ("I", tuple(range(2**32 - 24, 2**32))),
+    ("f", tuple(i / 16 for i in range(-12, 12))),
+])
+def test_mixed_component_uploads(test_window: Window, data_type: DataTypes, values: tuple[int | float, ...]) -> None:
+    """Switch from typed data to odd-width RGB and back before uploading a BGRA array layer."""
+    test_window.switch_to()
+    context = test_window.context
+    if (data_type == "f" and not context.info.pixel_transfer.direct_texture_readback
+            and not context.info.have_extension("GL_EXT_color_buffer_float")):
+        pytest.skip("Reading floating-point textures through a framebuffer requires GL_EXT_color_buffer_float.")
+    rgb = bytes(range(18))
+    bgra = bytes(range(32, 56))
+    with ExitStack() as stack:
+        typed = Texture.create(3, 2, internal_format_type=data_type, internal_format_size=32,
+                               filters=TextureFilter.NEAREST, context=context)
+        stack.callback(typed.delete)
+        typed.bind()
+        typed.upload(ImageData(3, 2, "RGBA", struct.pack(f"24{data_type}", *values), data_type=data_type), 0, 0, 0)
+
+        volume = pyglet.graphics.Texture3D.create(3, 2, tex_type=TextureType.TYPE_3D, context=context)
+        stack.callback(volume.delete)
+        volume.bind()
+        volume.upload(ImageData(3, 2, "RGB", rgb), 0, 0, 0)
+
+        shorts = tuple(range(65512, 65536))
+        short_array = pyglet.graphics.TextureArray.create(
+            3, 2, max_depth=2, internal_format_type="I", internal_format_size=16,
+            filters=TextureFilter.NEAREST, context=context,
+        )
+        stack.callback(short_array.delete)
+        short_array.bind()
+        short_array.upload(ImageData(3, 2, "RGBA", struct.pack("24H", *shorts), data_type="H"), 0, 0, 1)
+
+        typed.bind()
+        last = struct.pack(f"4{data_type}", *values[:4])
+        typed.upload(ImageData(1, 1, "RGBA", last, data_type=data_type), 2, 1, 0)
+
+        array = pyglet.graphics.TextureArray.create(3, 2, max_depth=2, context=context)
+        stack.callback(array.delete)
+        array.bind()
+        array.upload(ImageData(3, 2, "BGRA", bgra[12:] + bgra[:12], pitch=-12), 0, 0, 1)
+
+        assert tuple(typed.read_pixels().data) == values[:-4] + values[:4]
+        assert tuple(short_array.read_pixels(z=1).data) == shorts
+        assert bytes(volume.read_pixels().data) == b"".join(rgb[i:i + 3] + b"\xff" for i in range(0, 18, 3))
+        assert bytes(array.read_pixels(z=1).data) == b"".join(bgra[i:i + 3][::-1] + bgra[i + 3:i + 4]
+                                                             for i in range(0, 24, 4))
 
 
 @require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)

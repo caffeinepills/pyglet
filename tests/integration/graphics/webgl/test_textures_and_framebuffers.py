@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from contextlib import ExitStack
 from ctypes import c_float, c_uint32
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -214,6 +215,55 @@ def test_signed_rgb_upload(webgl_window: Window) -> None:
         gl.bindFramebuffer(gl.FRAMEBUFFER, previous)
         gl.deleteFramebuffer(framebuffer)
         texture.delete()
+
+
+def test_mixed_component_uploads(webgl_window: Window) -> None:
+    """Read each target at full precision after switching component widths and signedness."""
+    import js  # noqa: PLC0415
+
+    context = webgl_window.context
+    gl = context.gl
+    signed = tuple(range(-70000, -69976))
+    unsigned = tuple(range(65512, 65536))
+    rgb = bytes(range(18))
+    with ExitStack() as stack:
+        volume = pyglet.graphics.Texture3D.create(
+            3, 2, tex_type=pyglet.enums.TextureType.TYPE_3D, internal_format_type="i", internal_format_size=32,
+            filters=pyglet.enums.TextureFilter.NEAREST, context=context,
+        )
+        stack.callback(volume.delete)
+        volume.bind()
+        volume.upload(pyglet.image.ImageData(3, 2, "RGBA", struct.pack("24i", *signed), data_type="i"), 0, 0, 0)
+
+        array = pyglet.graphics.TextureArray.create(
+            3, 2, max_depth=2, internal_format_type="I", internal_format_size=16,
+            filters=pyglet.enums.TextureFilter.NEAREST, context=context,
+        )
+        stack.callback(array.delete)
+        array.bind()
+        array.upload(pyglet.image.ImageData(3, 2, "RGBA", struct.pack("24H", *unsigned), data_type="H"), 0, 0, 1)
+
+        texture = pyglet.graphics.Texture.create(3, 2, context=context)
+        stack.callback(texture.delete)
+        texture.bind()
+        texture.upload(pyglet.image.ImageData(3, 2, "RGB", rgb), 0, 0, 0)
+        assert gl.getError() == gl.NO_ERROR
+        assert bytes(texture.fetch().get_bytes()) == b"".join(rgb[i:i + 3] + b"\xff" for i in range(0, 18, 3))
+
+        framebuffer = gl.createFramebuffer()
+        stack.callback(gl.deleteFramebuffer, framebuffer)
+        stack.callback(gl.bindFramebuffer, gl.FRAMEBUFFER, gl.getParameter(gl.FRAMEBUFFER_BINDING))
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
+        for target, layer, buffer, dtype, expected in (
+            (volume, 0, js.Int32Array, gl.INT, signed),
+            (array, 1, js.Uint32Array, gl.UNSIGNED_INT, unsigned),
+        ):
+            gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, target.handle, 0, layer)
+            assert gl.checkFramebufferStatus(gl.FRAMEBUFFER) == gl.FRAMEBUFFER_COMPLETE
+            pixels = buffer.new(24)
+            gl.readPixels(0, 0, 3, 2, gl.RGBA_INTEGER, dtype, pixels)
+            assert gl.getError() == gl.NO_ERROR
+            assert tuple(pixels.to_py()) == expected
 
 
 @pytest.mark.parametrize("data_type", ["h", "H"])

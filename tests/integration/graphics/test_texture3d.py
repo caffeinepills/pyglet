@@ -1,11 +1,13 @@
 import unittest
+from contextlib import ExitStack
+from itertools import permutations
 
 import pytest
 
 from pyglet.enums import AddressMode, TextureFilter, TextureType
 from pyglet.graphics import TextureError
 
-from pyglet.graphics import Texture3D
+from pyglet.graphics import Texture, Texture3D, TextureArray
 from pyglet.image import ImageData, ImageGrid
 from pyglet.window import Window
 
@@ -129,6 +131,43 @@ class TestTexture3D(unittest.TestCase):
         self.set_grid_image(10, 9, rows, cols, 3, 7)
         for i in range(rows * cols):
             self.check_cell(self.grid[i], i)
+
+
+@skip_graphics_api(GraphicsAPIGroups.GL2)
+@pytest.mark.parametrize("order", list(permutations(("2d", "3d", "array"))), ids="-".join)
+@pytest.mark.parametrize("sign", [1, -1], ids=["bottom-up", "top-down"])
+def test_mixed_texture_uploads(test_window: Window, order: tuple[str, ...], sign: int) -> None:
+    """Switch targets and row layouts without resetting state or reading back between uploads."""
+    test_window.switch_to()
+    context = test_window.context
+    rows = [bytes(range(i, i + 20)) + bytes(4) for i in range(0, 80, 20)]
+    source = ImageData(5, 4, "RGBA", b"".join(rows[::sign]), pitch=sign * 24)
+    expected = {
+        "2d": bytes(range(41, 65)),
+        "3d": rows[1][4:16] + rows[2][4:16],
+        "array": bytes(range(101, 197)),
+        "last": bytes(range(201, 225)),
+    }
+    with ExitStack() as stack:
+        textures: dict[str, Texture] = {}
+        for kind in (*order, "last"):
+            if kind == "3d":
+                texture = Texture3D.create(3, 2, tex_type=TextureType.TYPE_3D, blank_data=False, context=context)
+            elif kind == "array":
+                texture = TextureArray.create(6, 4, max_depth=1, context=context)
+            else:
+                texture = Texture.create(3, 2, blank_data=False, context=context)
+            stack.callback(texture.delete)
+            textures[kind] = texture
+            if kind == "3d":
+                image = source.get_region(1, 1, 3, 2)
+            else:
+                image = ImageData(texture.width, texture.height, "RGBA", expected[kind])
+            texture.bind()
+            texture.upload(image, 0, 0, 0)
+
+        for kind, texture in textures.items():
+            assert bytes(texture.fetch().get_bytes("RGBA", texture.width * 4)) == expected[kind], kind
 
 
 @skip_graphics_api(GraphicsAPIGroups.GL2)
