@@ -1,9 +1,12 @@
-from ctypes import Array, byref, c_float, c_int, c_uint
+from __future__ import annotations
+
+from ctypes import Array, byref, c_float, c_int, c_uint, sizeof
+from typing import TYPE_CHECKING
 
 import pyglet
 import pytest
 
-from pyglet.enums import ComponentFormat, TextureFilter
+from pyglet.enums import ComponentFormat, TextureFilter, TextureType
 from pyglet.graphics import Texture
 from pyglet.graphics.api.gl import gl
 from pyglet.graphics.api.gl.framebuffer import GLFramebuffer
@@ -12,6 +15,9 @@ from pyglet.graphics.api.gl.texture import _get_internal_format
 from pyglet.image import ImageData
 from pyglet.window import Window
 from tests.annotations import GraphicsAPIGroups, require_graphics_api
+
+if TYPE_CHECKING:
+    from typing import Any
 
 
 pytestmark = require_graphics_api(GraphicsAPIGroups.GL3)
@@ -46,6 +52,67 @@ def test_texture_array_creation_sets_distinct_sampler_filters(test_window):
         assert value.value == gl.GL_LINEAR
     finally:
         texture.delete()
+
+
+def _unpack_state(window: Window) -> dict[int, int]:
+    state = {}
+    for parameter in (gl.GL_UNPACK_ALIGNMENT, gl.GL_UNPACK_ROW_LENGTH, gl.GL_UNPACK_SKIP_PIXELS,
+                      gl.GL_UNPACK_SKIP_ROWS, gl.GL_UNPACK_IMAGE_HEIGHT, gl.GL_UNPACK_SKIP_IMAGES):
+        value = gl.GLint()
+        window.context.glGetIntegerv(parameter, byref(value))
+        state[parameter] = value.value
+    return state
+
+
+@pytest.mark.parametrize("kind", ["2d", "3d", "array"])
+@pytest.mark.parametrize("allocation", ["blank", "mipmap"])
+def test_unpack_allocation_after_upload(test_window: Window, monkeypatch: pytest.MonkeyPatch,
+                                        kind: str, allocation: str) -> None:
+    """An aligned 6x4 upload must not cause a subsequent 3x2 allocation to overread."""
+    test_window.switch_to()
+    context = test_window.context
+    previous = _unpack_state(test_window)
+    if kind == "array":
+        texture = pyglet.graphics.TextureArray.create(6, 4, max_depth=1, context=context)
+    elif kind == "3d":
+        texture = pyglet.graphics.Texture3D.create(6, 4, tex_type=TextureType.TYPE_3D, context=context)
+    else:
+        texture = Texture.create(6, 4, context=context)
+    try:
+        texture.bind()
+        texture.upload(ImageData(6, 4, "RGBA", bytes(96)), 0, 0, 0)
+        layered = allocation == "mipmap" and kind != "2d"
+        entry_point = "glTexImage3D" if layered else "glTexImage2D"
+        calls: list[tuple[tuple[Any, ...], dict[int, int]]] = []
+
+        def capture_allocation(*args: Any) -> None:
+            # Never pass a potentially undersized allocation to the native driver.
+            if args[-1] is not None:
+                calls.append((args, _unpack_state(test_window)))
+
+        monkeypatch.setattr(context, entry_point, capture_allocation)
+        if allocation == "mipmap":
+            texture.init_mipmaps(2)
+        else:
+            Texture.create(3, 2, blank_data=True, context=context).delete()
+
+        (args, state), = calls
+        assert args[3:5] == (3, 2)
+        if layered:
+            assert args[5] == 1
+        assert args[-3:-1] == (gl.GL_RGBA, gl.GL_UNSIGNED_BYTE)
+        assert state[gl.GL_UNPACK_SKIP_PIXELS] == state[gl.GL_UNPACK_SKIP_ROWS] == 0
+        assert state[gl.GL_UNPACK_ROW_LENGTH] in (0, 3)
+        if layered:
+            assert state[gl.GL_UNPACK_SKIP_IMAGES] == 0
+        # The second row starts at the next aligned address. The last row needs no padding.
+        alignment = state[gl.GL_UNPACK_ALIGNMENT]
+        stride = (12 + alignment - 1) // alignment * alignment
+        assert stride + 12 <= sizeof(args[-1])
+    finally:
+        texture.delete()
+        for parameter, value in previous.items():
+            context.glPixelStorei(parameter, value)
 
 
 @pytest.mark.parametrize("top_down", [False, True])

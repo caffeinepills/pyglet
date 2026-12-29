@@ -461,6 +461,8 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
     def _allocate_mipmap_level(self, level: int, width: int, height: int, depth: int,
                                data_size: int | None) -> None:
         data = self._allocation_component_type.new(data_size) if data_size is not None else None
+        if data is not None:
+            self._gl.pixelStorei(GL_UNPACK_ALIGNMENT, 1)
         self._gl.texImage2D(
             self.target,
             level,
@@ -652,6 +654,8 @@ class WebGLTexture(Texture["WebGL2SurfaceContext"]):
         gl.texParameteri(target, GL_TEXTURE_MAG_FILTER, texture._gl_mag_filter)
 
         data = texture._allocation_component_type.new(width * height * len(internal_format)) if blank_data else None
+        if data is not None:
+            gl.pixelStorei(GL_UNPACK_ALIGNMENT, 1)
         texture._allocate(data)
         if blank_data:
             texture._mark_mipmap_valid(0)
@@ -739,6 +743,8 @@ class _WebGLLayeredTexture:
     def _allocate_mipmap_level(self, level: int, width: int, height: int, depth: int,
                                data_size: int | None) -> None:
         data = self._allocation_component_type.new(data_size) if data_size is not None else None
+        if data is not None:
+            self._gl.pixelStorei(GL_UNPACK_ALIGNMENT, 1)
         self._gl.texImage3D(
             self.target,
             level,

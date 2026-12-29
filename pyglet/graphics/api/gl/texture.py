@@ -313,6 +313,12 @@ _component_types: dict[str, CType] = {
     "d": gl.GLdouble,
 }
 
+# GLES requires the integer transfer width to match storage even for a null allocation.
+_integer_allocation_types = {
+    "i": {8: "b", 16: "h", 32: "i"},
+    "I": {8: "B", 16: "H", 32: "I"},
+}
+
 
 def _get_gl_format_and_type(fmt: str, data_type: str) -> tuple[int, int]:
     gl_format = _api_pixel_formats.get(fmt)
@@ -388,8 +394,12 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         self._gl_min_filter = texture_map[self.min_filter]
         self._gl_mag_filter = texture_map[self.mag_filter]
         self._gl_internal_format = _get_internal_format(internal_format, internal_format_size, internal_format_type)
-        self._gl_allocation_type = _data_types[internal_format_type]
-        self._allocation_component_type = _component_types[internal_format_type]
+        allocation_type = internal_format_type
+        if (internal_format_type in _integer_allocation_types
+                and internal_format not in (ComponentFormat.D, ComponentFormat.DS)):
+            allocation_type = _integer_allocation_types[internal_format_type][internal_format_size]
+        self._gl_allocation_type = _data_types[allocation_type]
+        self._allocation_component_type = _component_types[allocation_type]
         if (
             internal_format == ComponentFormat.BGRA
             and context.info.get_opengl_api() in (GraphicsAPI.OPENGL_ES_2, GraphicsAPI.OPENGL_ES_3)
@@ -464,6 +474,8 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
     def _allocate_mipmap_level(self, level: int, width: int, height: int, depth: int,
                                data_size: int | None) -> None:
         data = (self._allocation_component_type * data_size)() if data_size is not None else None
+        if data is not None:
+            self._context.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         if self.immutable:
             if data is not None:
                 self._context.glTexSubImage2D(
@@ -640,6 +652,9 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
             ctx.glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, mipmap_levels - 1)
 
         data = (texture._allocation_component_type * (width * height * len(internal_format)))() if blank_data else None
+        if data is not None:
+            # Blank rows are tightly packed regardless of the previous upload's pitch.
+            ctx.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         texture._allocate(data)
         if blank_data:
             texture._mark_mipmap_valid(0)
@@ -789,6 +804,8 @@ class _GLLayeredTexture:
     _handle: int | None
     target: int
     _gl_internal_format: int
+    _gl_allocation_type: int
+    _allocation_component_type: CType
     internal_format: ComponentFormat
     internal_format_type: str
 
@@ -800,13 +817,15 @@ class _GLLayeredTexture:
 
     def _allocate_mipmap_level(self, level: int, width: int, height: int, depth: int,
                                data_size: int | None) -> None:
-        data = (GLubyte * data_size)() if data_size is not None else None
+        data = (self._allocation_component_type * data_size)() if data_size is not None else None
+        if data is not None:
+            self._context.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         self._context.glTexImage3D(self.target, level,
                                    self._gl_internal_format,
                                    width, height, depth,
                                    0,
                                    _get_base_format(self.internal_format, self.internal_format_type),
-                                   GL_UNSIGNED_BYTE,
+                                   self._gl_allocation_type,
                                    data)
 
     def _update_subregion(self, image_data: ImageData | ImageDataRegion, x: int, y: int, z: int,
@@ -853,7 +872,7 @@ class GLTexture3D(_GLLayeredTexture, _Texture3DShared[GLTextureRegion, OpenGLSur
                              self.width, self.height, self.images,
                              0,
                              _get_base_format(self.internal_format, self.internal_format_type),
-                             GL_UNSIGNED_BYTE,
+                             self._gl_allocation_type,
                              data)
         self._context.glFlush()
 
@@ -898,7 +917,7 @@ class GLTexture3D(_GLLayeredTexture, _Texture3DShared[GLTextureRegion, OpenGLSur
         texture.images = len(images)
 
         size = texture.width * texture.height * texture.images * len(internal_format)
-        data = (GLubyte * size)()
+        data = (texture._allocation_component_type * size)()
 
         ctx.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
 
@@ -970,7 +989,6 @@ class GLTextureArray(_GLLayeredTexture, TextureArray[OpenGLSurfaceContext], GLTe
         ctx.glTexParameteri(texture.target, GL_TEXTURE_MAG_FILTER, texture._gl_mag_filter)
         texture._allocate(None)
         if blank_data or mipmap_levels > 1:
-            ctx.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
             texture.init_mipmaps(levels=mipmap_levels, blank_data=blank_data)
         return texture
 
@@ -980,7 +998,7 @@ class GLTextureArray(_GLLayeredTexture, TextureArray[OpenGLSurfaceContext], GLTe
                          self.width, self.height, self.max_depth,
                          0,
                          _get_base_format(self.internal_format, self.internal_format_type),
-                         GL_UNSIGNED_BYTE,
+                         self._gl_allocation_type,
                          data)
 
     def _get_mipmap_depth(self, level: int) -> int:

@@ -138,6 +138,33 @@ def test_texture_array_creation_sets_distinct_sampler_filters(webgl_window):
         texture.delete()
 
 
+@pytest.mark.parametrize("kind", ["2d", "3d", "array"])
+@pytest.mark.parametrize("allocation", ["blank", "mipmap"])
+def test_unpack_allocation_after_upload(webgl_window: Window, kind: str, allocation: str) -> None:
+    """A 3x2 allocation must accept packed rows immediately after a 6x4 upload."""
+    context = webgl_window.context
+    gl = context.gl
+    previous = gl.getParameter(gl.UNPACK_ALIGNMENT)
+    if kind == "array":
+        texture = pyglet.graphics.TextureArray.create(6, 4, max_depth=1, context=context)
+    elif kind == "3d":
+        texture = pyglet.graphics.Texture3D.create(6, 4, tex_type=pyglet.enums.TextureType.TYPE_3D, context=context)
+    else:
+        texture = pyglet.graphics.Texture.create(6, 4, context=context)
+    try:
+        texture.bind()
+        texture.upload(pyglet.image.ImageData(6, 4, "RGBA", bytes(96)), 0, 0, 0)
+        assert gl.getError() == gl.NO_ERROR
+        if allocation == "mipmap":
+            texture.init_mipmaps(2)
+        else:
+            pyglet.graphics.Texture.create(3, 2, blank_data=True, context=context).delete()
+        assert gl.getError() == gl.NO_ERROR
+    finally:
+        texture.delete()
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, previous)
+
+
 @pytest.mark.parametrize("top_down", [False, True])
 @pytest.mark.parametrize("width", [2, 3])
 @pytest.mark.parametrize("internal_format", [ComponentFormat.RGB, ComponentFormat.RGBA])
