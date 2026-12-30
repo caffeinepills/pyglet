@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-
+from array import array
 from contextlib import contextmanager
 from ctypes import byref, Array, sizeof
 from typing import TYPE_CHECKING
@@ -121,6 +121,8 @@ if TYPE_CHECKING:
     from pyglet.graphics.api.gl.framebuffer import GLFramebuffer
     from pyglet.graphics.resource import TextureKey
     from pyglet.image.base import ImageBuffer
+
+    _UploadData = tuple[ImageBuffer, int, int, ImageDataRegion | None]
 
 
 class GLPixelReadback(PixelReadback[OpenGLSurfaceContext]):
@@ -315,7 +317,7 @@ _component_types: dict[str, CType] = {
 }
 
 # GLES requires the integer transfer width to match storage even for a null allocation.
-_integer_allocation_types = {
+_integer_allocation_types: dict[str, dict[int, DataTypes]] = {
     "i": {8: "b", 16: "h", 32: "i"},
     "I": {8: "B", 16: "H", 32: "I"},
 }
@@ -352,17 +354,6 @@ def _normalize_upload_format(data_format: str) -> str:
             raise TextureFormatError(msg)
         fmt = normalized_format
     return fmt
-
-
-def _get_upload_format(context: OpenGLSurfaceContext, data_format: str) -> str:
-    """Return a component order that the active backend can upload directly."""
-    data_format = _normalize_upload_format(data_format)
-    if not context.info.pixel_transfer.bgra_upload:
-        if data_format == "BGRA":
-            return "RGBA"
-        if data_format == "BGR":
-            return "RGB"
-    return data_format
 
 
 def _upload_buffer(data: ImageBuffer) -> bytes | Array:
@@ -414,6 +405,7 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         self._allocation_component_type = _component_types[allocation_type]
         if (
             internal_format == ComponentFormat.BGRA
+            and internal_format_type == "B" and internal_format_size == 8
             and context.info.get_opengl_api() in (GraphicsAPI.OPENGL_ES_2, GraphicsAPI.OPENGL_ES_3)
             and context.info.pixel_transfer.bgra_upload
         ):
@@ -451,6 +443,38 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         if self._handle is not None:
             self._context.delete_texture(self._handle)
             self._handle = None
+
+    @classmethod
+    def _prepare_gles_upload(cls, context: OpenGLSurfaceContext, image: ImageData, storage: str, bits: int,
+                             destination: ComponentFormat | None = None) -> tuple[str, DataTypes, _UploadData | None]:
+        """Return the GLES format and type, plus packed data only when the width changes."""
+        fmt = _normalize_upload_format(image.format)
+        # LA and RG (also L and R) already have identical GL layouts.
+        if destination is not None and _api_pixel_formats[fmt] != _api_pixel_formats[destination.value]:
+            fmt = destination.value
+        if fmt in ("BGR", "BGRA") and (storage != "B" or not context.info.pixel_transfer.bgra_upload):
+            fmt = "RGBA" if fmt == "BGRA" else "RGB"
+
+        integer_types = _integer_allocation_types.get(storage)
+        if integer_types is None or fmt in ("D", "DS"):
+            return fmt, image.data_type, None
+        target = integer_types.get(bits)
+        if target is None:
+            raise TextureFormatError(f"Unsupported {bits}-bit integer texture storage.")
+        if target == image.data_type:
+            return fmt, target, None
+        if image.data_type not in integer_types.values():
+            raise TextureFormatError("GLES integer textures require integer components with matching signedness.")
+
+        # GLES reads integers as 32-bit values but requires the storage width on upload.
+        data, _, _, _ = cls._get_upload_data(image, fmt)
+        size = image.width * image.height * len(fmt) * image.component_size
+        values = memoryview(data).cast("B")[:size].cast(image.data_type)
+        try:
+            packed = memoryview(array(target, values))
+        except OverflowError as exc:
+            raise TextureFormatError(f"Image values exceed the {bits}-bit texture range.") from exc
+        return fmt, target, (packed, 1, 0, None)
 
     def _begin_upload(self, region: ImageDataRegion | None, align: int, row_length: int) -> None:
         self._context.glPixelStorei(GL_UNPACK_ALIGNMENT, align)
@@ -539,11 +563,17 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         """
         ctx = context or pyglet.graphics.api.core.current_context
 
-        pixel_fmt = _get_upload_format(ctx, image_data.format)
-        gl_pfmt, gl_type = _get_gl_format_and_type(pixel_fmt, image_data.data_type, image_data.data_type)
-        image_bytes, align, row_length, region = cls._get_upload_data(
-            image_data, pixel_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
-        )
+        storage = image_data.data_type
+        if ctx.info.get_opengl_api() in (GraphicsAPI.OPENGL_ES_2, GraphicsAPI.OPENGL_ES_3):
+            pixel_fmt, transfer_type, upload = cls._prepare_gles_upload(ctx, image_data, storage, internal_format_size)
+        else:
+            pixel_fmt, transfer_type, upload = _normalize_upload_format(image_data.format), storage, None
+        gl_pfmt, gl_type = _get_gl_format_and_type(pixel_fmt, transfer_type, storage)
+        if upload is None:
+            upload = cls._get_upload_data(
+                image_data, pixel_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
+            )
+        image_bytes, align, row_length, region = upload
 
         tex_id = GLuint()
         ctx.glGenTextures(1, byref(tex_id))
@@ -551,7 +581,7 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         ctx.glBindTexture(target, tex_id.value)
 
         texture = cls(ctx, image_data.width, image_data.height, tex_id.value, tex_type,
-                      ComponentFormat(pixel_fmt), internal_format_size, image_data.data_type, filters,
+                      ComponentFormat(pixel_fmt), internal_format_size, storage, filters,
                       address_mode, anisotropic_level)
 
         ctx.glTexParameteri(target, GL_TEXTURE_MIN_FILTER, texture._gl_min_filter)
@@ -763,14 +793,18 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
     def _update_subregion(self, image_data: ImageData | ImageDataRegion, x: int, y: int, z: int,
                           level: int = 0) -> None:
         ctx = self._context
-        upload_fmt = _get_upload_format(ctx, image_data.format)
         if ctx.info.get_opengl_api() in (GraphicsAPI.OPENGL_ES_2, GraphicsAPI.OPENGL_ES_3):
-            upload_fmt = self.internal_format.value
-
-        fmt, gl_type = _get_gl_format_and_type(upload_fmt, image_data.data_type, self.internal_format_type)
-        data, align, row_length, region = self._get_upload_data(
-            image_data, upload_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
-        )
+            upload_fmt, transfer_type, upload = self._prepare_gles_upload(
+                ctx, image_data, self.internal_format_type, self.internal_format_size, self.internal_format,
+            )
+        else:
+            upload_fmt, transfer_type, upload = _normalize_upload_format(image_data.format), image_data.data_type, None
+        fmt, gl_type = _get_gl_format_and_type(upload_fmt, transfer_type, self.internal_format_type)
+        if upload is None:
+            upload = self._get_upload_data(
+                image_data, upload_fmt, unpack_row_length=ctx.info.pixel_transfer.unpack_row_length,
+            )
+        data, align, row_length, region = upload
         data = _upload_buffer(data)
         self._begin_upload(region, align, row_length)
         if self.tex_type in (TextureType.TYPE_3D, TextureType.TYPE_2D_ARRAY):

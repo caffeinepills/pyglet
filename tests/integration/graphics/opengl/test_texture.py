@@ -4,6 +4,7 @@ import struct
 from contextlib import ExitStack
 from ctypes import Array, byref, c_float, c_int, c_uint, c_ushort, sizeof
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pyglet
 import pytest
@@ -37,6 +38,28 @@ def test_rgb_upload_to_rgba_texture_is_opaque(test_window, source_format):
         texture.bind()
         texture.upload(ImageData(2, 1, source_format, data), 0, 0, 0)
         assert bytes(texture.fetch().get_bytes("RGBA", 8)) == bytes((0, 20, 30, 255, 40, 50, 60, 255))
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize(("source", "target"), [("LA", ComponentFormat.RG), ("RG", ComponentFormat.LA)])
+@pytest.mark.parametrize("kind", ["2d", "3d", "array"])
+def test_two_channel_upload(test_window: Window, source: str, target: ComponentFormat, kind: str) -> None:
+    """LA and RG both transfer two components through GL_RG."""
+    test_window.switch_to()
+    options: dict[str, Any] = {"internal_format": target, "context": test_window.context}
+    if kind == "array":
+        texture = pyglet.graphics.TextureArray.create(2, 2, max_depth=2, **options)
+    elif kind == "3d":
+        texture = pyglet.graphics.Texture3D.create(2, 2, tex_type=TextureType.TYPE_3D, **options)
+    else:
+        texture = Texture.create(2, 2, **options)
+    try:
+        texture.bind()
+        image = ImageData(2, 2, source, bytes((75, 122, 11, 32, 14, 43, 66, 88)))
+        texture.upload(image, 0, 0, 0)
+        assert bytes(texture.read_pixels().data) == bytes((75, 122, 0, 255, 11, 32, 0, 255,
+                                                          14, 43, 0, 255, 66, 88, 0, 255))
     finally:
         texture.delete()
 
@@ -329,6 +352,142 @@ def test_mixed_component_uploads(test_window: Window, data_type: DataTypes, valu
         assert bytes(volume.read_pixels().data) == b"".join(rgb[i:i + 3] + b"\xff" for i in range(0, 18, 3))
         assert bytes(array.read_pixels(z=1).data) == b"".join(bgra[i:i + 3][::-1] + bgra[i + 3:i + 4]
                                                              for i in range(0, 24, 4))
+
+
+@pytest.mark.parametrize("fmt", ["BGR", "BGRA"])
+@pytest.mark.parametrize("data_type", ["f", "i", "I", "H"])
+def test_typed_bgr_creation(test_window: Window, monkeypatch: pytest.MonkeyPatch, fmt: str,
+                            data_type: DataTypes) -> None:
+    """Check the actual transfer even for RGB formats that cannot be framebuffer attachments."""
+    test_window.switch_to()
+    context = test_window.context
+    if (data_type == "H" and not context.info.pixel_transfer.direct_texture_readback
+            and not context.info.have_extension("GL_EXT_texture_norm16")):
+        pytest.skip("Normalized 16-bit GLES textures require GL_EXT_texture_norm16.")
+    values = (3, 2, 1, 4)[:len(fmt)]
+    scale = 257 if data_type == "H" else 1
+    pixel = struct.pack(f"{len(fmt)}{data_type}", *(v * scale for v in values))
+    image = ImageData(2, 2, fmt, pixel * 4, pitch=2 * len(pixel), data_type=data_type)
+    allocate = context.glTexImage2D
+    transfers: list[tuple[int, bytes]] = []
+
+    def capture(*args: Any) -> None:
+        transfer_format, _, data = args[-3:]
+        # Never forward a truncated multi-byte buffer to the driver.
+        assert memoryview(data).nbytes == 4 * len(pixel)
+        transfers.append((transfer_format, bytes(data)))
+        allocate(*args)
+
+    monkeypatch.setattr(context, "glTexImage2D", capture)
+    texture = Texture.create_from_image(image, internal_format_size=8 * struct.calcsize(data_type),
+                                        filters=TextureFilter.NEAREST, context=context)
+    try:
+        (transfer_format, raw), = transfers
+        if transfer_format in (gl.GL_BGR, gl.GL_BGRA, gl.GL_BGR_INTEGER, gl.GL_BGRA_INTEGER):
+            assert raw == pixel * 4
+        else:
+            assert transfer_format in (gl.GL_RGB, gl.GL_RGBA, gl.GL_RGB_INTEGER, gl.GL_RGBA_INTEGER)
+            assert raw == struct.pack(f"{len(fmt)}{data_type}", *(v * scale for v in range(1, len(fmt) + 1))) * 4
+        if fmt == "BGRA" and (data_type != "f" or context.info.pixel_transfer.direct_texture_readback
+                              or context.info.have_extension("GL_EXT_color_buffer_float")):
+            assert tuple(texture.read_pixels().data) == (1, 2, 3, 4) * 4
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize("storage", ["i", "I", "f"])
+def test_typed_bgra_upload(test_window: Window, storage: DataTypes) -> None:
+    test_window.switch_to()
+    context = test_window.context
+    if (storage == "f" and not context.info.pixel_transfer.direct_texture_readback
+            and not context.info.have_extension("GL_EXT_color_buffer_float")):
+        pytest.skip("Floating-point framebuffer readback requires GL_EXT_color_buffer_float.")
+    texture = Texture.create(2, 1, internal_format=ComponentFormat.BGRA, internal_format_size=32,
+                             internal_format_type=storage, filters=TextureFilter.NEAREST, context=context)
+    try:
+        texture.bind()
+        image = ImageData(2, 1, "BGRA", struct.pack(f"4{storage}", 3, 2, 1, 4) * 2, pitch=32, data_type=storage)
+        texture.upload(image, 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == (1, 2, 3, 4) * 2
+    finally:
+        texture.delete()
+
+
+@pytest.mark.parametrize(("storage", "source", "pixel"), [
+    ("i", "b", (-128, -1, 0, 127)),
+    ("I", "B", (0, 1, 128, 255)),
+    ("i", "h", (-32768, -1, 0, 32767)),
+    ("I", "H", (0, 1, 32768, 65535)),
+])
+@pytest.mark.parametrize("kind", ["2d", "array"])
+def test_narrow_integer_reupload(test_window: Window, storage: str, source: DataTypes,
+                                 pixel: tuple[int, ...], kind: str) -> None:
+    """Integer readback uses 32-bit components even for an 8- or 16-bit texture."""
+    test_window.switch_to()
+    options: dict[str, Any] = {"internal_format_size": 8 * struct.calcsize(source), "internal_format_type": storage,
+                               "filters": TextureFilter.NEAREST, "context": test_window.context}
+    if kind == "array":
+        texture = pyglet.graphics.TextureArray.create(2, 1, max_depth=2, **options)
+    else:
+        texture = Texture.create(2, 1, **options)
+    try:
+        texture.bind()
+        row = bytes(4 * struct.calcsize(source)) + struct.pack(f"4{source}", *pixel)
+        texture.upload(ImageData(2, 1, "RGBA", row, pitch=len(row), data_type=source), 0, 0, 0)
+        readback = texture.read_pixels().to_image_data()
+        assert readback.data_type == storage
+        texture.bind()
+        texture.upload(readback.get_region(1, 0, 1, 1), 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == pixel * 2
+    finally:
+        texture.delete()
+
+
+@require_graphics_api(["gles3"])
+@pytest.mark.parametrize("create", [True, False])
+def test_gles_integer_conversion_packs_once(test_window: Window, create: bool) -> None:
+    """Only the source region needs layout processing when narrowing 32-bit components."""
+    test_window.switch_to()
+    values = tuple(range(24))
+    image = ImageData(3, 2, "RGBA", struct.pack("24I", *values), data_type="I").get_region(1, 0, 2, 2)
+    with ExitStack() as stack:
+        if not create:
+            texture = Texture.create(2, 2, internal_format_type="I", internal_format_size=8,
+                                     filters=TextureFilter.NEAREST, context=test_window.context)
+            stack.callback(texture.delete)
+            texture.bind()
+        with patch.object(Texture, "_get_upload_data", wraps=Texture._get_upload_data) as prepare:
+            if create:
+                texture = Texture.create_from_image(image, internal_format_size=8,
+                                                    filters=TextureFilter.NEAREST, context=test_window.context)
+                stack.callback(texture.delete)
+            else:
+                texture.upload(image, 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == values[4:12] + values[16:]
+        prepare.assert_called_once()
+
+
+def test_invalid_integer_storage_width(test_window: Window) -> None:
+    test_window.switch_to()
+    image = ImageData(1, 1, "RGBA", bytes(16), data_type="I")
+    with pytest.raises(TextureFormatError):
+        Texture.create_from_image(image, internal_format_size=24, context=test_window.context)
+
+
+@require_graphics_api(["gles3"])
+@pytest.mark.parametrize(("storage", "source", "value"), [("I", "I", 256), ("i", "i", -129), ("I", "i", -1)])
+def test_invalid_integer_transfer(test_window: Window, storage: str, source: DataTypes, value: int) -> None:
+    test_window.switch_to()
+    texture = Texture.create(1, 1, internal_format_type=storage, internal_format_size=8,
+                             filters=TextureFilter.NEAREST, context=test_window.context)
+    try:
+        texture.bind()
+        image = ImageData(1, 1, "RGBA", struct.pack(f"4{source}", value, 0, 0, 0), pitch=16, data_type=source)
+        with pytest.raises(TextureFormatError):
+            texture.upload(image, 0, 0, 0)
+        assert tuple(texture.read_pixels().data) == (0, 0, 0, 0)
+    finally:
+        texture.delete()
 
 
 @require_graphics_api(GraphicsAPIGroups.MODERN_DESKTOP_GL)
