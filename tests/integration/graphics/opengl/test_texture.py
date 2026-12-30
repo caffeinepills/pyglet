@@ -140,6 +140,29 @@ def test_texture_array_add_image_region(test_window: Window, top_down: bool, wid
         texture.delete()
 
 
+@pytest.mark.parametrize(("width", "height"), [(2, 8), (8, 2), (4, 4)])
+def test_array_mipmap_readback(test_window: Window, width: int, height: int) -> None:
+    """Adding mip levels must keep each array layer readable, including one-pixel-wide levels."""
+    test_window.switch_to()
+    texture = pyglet.graphics.TextureArray.create(width, height, max_depth=2, context=test_window.context)
+    pixels = (bytes((7, 11, 23, 255)), bytes((101, 113, 127, 255)))
+    try:
+        texture.bind()
+        for layer, pixel in enumerate(pixels):
+            texture.upload(ImageData(width, height, "RGBA", pixel * (width * height)), 0, 0, layer)
+
+        texture.init_mipmaps(2)
+        for layer, pixel in enumerate(pixels):
+            assert bytes(texture.read_pixels(z=layer).data) == pixel * (width * height)
+            assert bytes(texture.read_pixels(z=layer, level=1).data) == bytes((width // 2) * (height // 2) * 4)
+
+        texture.generate_mipmaps()
+        for layer, pixel in enumerate(pixels):
+            assert bytes(texture.read_pixels(z=layer, level=texture.mipmap_count - 1).data) == pixel
+    finally:
+        texture.delete()
+
+
 def test_read_pixels_returns_zero_copy_typed_buffer(test_window):
     test_window.switch_to()
     texture = pyglet.graphics.Texture.create(2, 2, blank_data=True, context=test_window.context)

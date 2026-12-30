@@ -955,10 +955,28 @@ class GLTextureArray(_GLLayeredTexture, TextureArray[OpenGLSurfaceContext], GLTe
         texture.bind()
         ctx.glTexParameteri(texture.target, GL_TEXTURE_MIN_FILTER, texture._gl_min_filter)
         ctx.glTexParameteri(texture.target, GL_TEXTURE_MAG_FILTER, texture._gl_mag_filter)
+        # Mesa can lose framebuffer access when the first added mip is one texel
+        # wide or tall and the layer count stays constant. Specify the full range
+        # before allocating level zero so it need not infer it from level one.
+        if max_depth > 1 and min(width, height) < 4:
+            ctx.glTexParameteri(texture.target, GL_TEXTURE_MAX_LEVEL, max_levels - 1)
         texture._allocate(None)
         if blank_data or mipmap_levels > 1:
             texture.init_mipmaps(levels=mipmap_levels, blank_data=blank_data)
         return texture
+
+    def init_mipmaps(self, levels: int | None = None, blank_data: bool = True) -> int:
+        previous = self.mipmap_count
+        count = super().init_mipmaps(levels, blank_data)
+        if count > previous:
+            # Only defined levels can participate in framebuffer completeness checks.
+            self._context.glTexParameteri(self.target, GL_TEXTURE_MAX_LEVEL, count - 1)
+        return count
+
+    def _generate_mipmaps(self) -> None:
+        # Generation can extend a partially initialized chain to its full length.
+        self._context.glTexParameteri(self.target, GL_TEXTURE_MAX_LEVEL, self._compute_mipmap_count() - 1)
+        super()._generate_mipmaps()
 
     def _allocate(self, data: None | Array) -> None:
         self._context.glTexImage3D(self.target, 0,
