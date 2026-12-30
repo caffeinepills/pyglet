@@ -471,7 +471,8 @@ class GLTexture(Texture[OpenGLSurfaceContext]):
         size = image.width * image.height * len(fmt) * image.component_size
         values = memoryview(data).cast("B")[:size].cast(image.data_type)
         try:
-            packed = memoryview(array(target, values))
+            # Iteration converts component values on runtimes that copy a memoryview as raw bytes.
+            packed = memoryview(array(target, iter(values)))
         except OverflowError as exc:
             raise TextureFormatError(f"Image values exceed the {bits}-bit texture range.") from exc
         return fmt, target, (packed, 1, 0, None)
